@@ -1,33 +1,28 @@
 # Oyun Saat
 
-Windows 10 ve 11 için Rust ile yazılmış oyun süresi takipçisi. Oyunları bir kez .exe dosyalarından ekle. Sonra oyunları mevcut kısayollarından aç. Uygulama penceresi kapatıldığında takip sistem tepsisinde sürer. Tepsi menüsünden Windows açılışında başlamasını ayarlayabilir veya uygulamadan çıkabilirsin.
+Oyun Saat, Windows’ta oyun sürelerini arka planda kaydeder. GOG oyunları dahil, eklediğin oyunları mevcut kısayollarından açabilirsin. Uygulama sistem tepsisinde çalışır ve süreleri bilgisayarında saklar.
 
-## Windows derlemesi
+**[Windows için OyunSaat.exe’yi indir](https://github.com/ssahisn7/oyun-saat/releases/download/v0.1.0/OyunSaat.exe)**
 
-Derlemek için Rust, x64 MSVC hedefi ve Visual Studio Build Tools'un C++ masaüstü araçları gerekir. Kaynak klasöründe `build-windows.cmd` dosyasını çalıştır. Sonuç `dist\OyunSaat.exe`. Derlenen uygulama için Rust ve derleme araçları gerekmez.
+## Kullanım
 
-İlk açılışta **Oyun ekle…** düğmesinden oyunun kendi .exe dosyasını seç. Kısayol bir başlatıcıyı açıyorsa oyunun asıl çalışan .exe dosyasını ekle.
+1. `OyunSaat.exe` dosyasını aç ve **Oyun ekle…** ile oyunun `.exe` dosyasını seç.
+2. Oyunu her zamanki kısayolundan başlat. Sayaç oyun açıldığında başlar, kapandığında durur.
+3. Oyun Saat’in penceresini kapatabilirsin. Takip sistem tepsisinde sürer.
 
-Uygulama üç saniyede bir süreç listesine bakar ve yalnızca seçilen tam yürütülebilir dosya yollarını eşleştirir. Aynı oyunun birden çok kopyası aynı anda açılırsa tek süre sayılır. Oyun açık kaldığı sürece sayar. Windows uyku süresi sayılmaz. Süre örnekleme aralığına göre birkaç saniye eksik kalabilir. Uygulama, süreleri yaklaşık 30 saniyede bir ve oyun kapanınca `%LOCALAPPDATA%\OyunSaat\games.json` dosyasına kaydeder.
+Kısayol önce bir CMD dosyası veya launcher açıyorsa, oyunun kendisini seç. Oyun açıkken **Görev Yöneticisi → Ayrıntılar** bölümünde oyun işlemine sağ tıkla ve **Dosya konumunu aç** seçeneğini kullan.
 
-## HowLongToBeat bağlantısı
+## HowLongToBeat (isteğe bağlı)
 
-Bu sürüm HowLongToBeat’in belgelenmemiş web uçlarını kullanır. Bağlantı mevcut bir kişisel oyun kaydına yapılır. Uygulama profildeki başlangıç süresine daha sonra takip ettiği süreyi ekler. Gönderimden önce kaydı okur ve güncellemenin sonucunu tekrar okuyarak doğrular. Bir ağ kesintisi olursa hedef toplam yerelde kalır ve aynı toplamla yeniden denenir.
+Oyun Saat, eşleştirdiğin profil kaydına bağlantıdan sonraki oynama süreni ekler. Gönderim oyun kapanınca yapılır. Bu deneysel özellik ilk bağlantı için tarayıcıdan bir ağ kaydı (HAR) ister.
 
-1. Edge veya Chrome’dan HowLongToBeat’e giriş yap. Oyunun profilindeki düzenleme sayfasını aç. Adres `https://howlongtobeat.com/submit/edit/…` şeklindedir.
-2. Geliştirici araçlarının **Network** sekmesini aç. Geliştirici araçları ayarlarında **Allow to generate HAR with sensitive data** seçeneğini etkinleştir. Ağ listesini temizle ve düzenleme sayfasını yeniden yükle.
-3. Ağ kaydını **Export HAR (with sensitive data)** ile yerel bir dosyaya aktar. Oyun Saat’te oyunu seç, **HLTB bağla…** düğmesine bas ve dosyayı seç. Gösterilen kayıt numarasını kontrol et.
-4. İşlem bitince HAR dosyasını sil. Dosya oturum çerezleri içerir. Uygulama gerekli HowLongToBeat oturum bilgisini Windows kullanıcı hesabına bağlı şifrelemeyle saklar.
+1. Edge veya Chrome’da HowLongToBeat’e giriş yap. Profilinde zaten bulunan oyunun **düzenleme** sayfasını aç. Adres `howlongtobeat.com/submit/edit/…` ile başlar.
+2. **F12 → Network (Ağ)** sekmesini aç. Geliştirici araçlarının ayarlarında **Allow to generate HAR with sensitive data** seçeneğini aç. Ağ listesini temizle ve **Ctrl+Shift+R** ile sayfayı yenile.
+3. **Export HAR (with sensitive data)** ile ağ kaydını kaydet. Oyun Saat’te oyunu seç, **HLTB bağla…** ile dosyayı aç ve gösterilen kayıt numarasını onayla.
+4. HAR dosyasını sil. Dosya oturum bilgisi içerir ve paylaşılmamalıdır.
 
-Oyunlar kapandıktan sonra gönderim otomatik denenir. **Gönder** düğmesi hemen yeniden dener. Oturum süresi dolarsa aynı oyun kaydı için bağlantıyı yeni bir HAR dosyasıyla yenile. Sitedeki sürenin başka bir yerden değiştiği görülürse uygulama yazmayı durdurur. Yeni bir başlangıç tutarı belirlemek için bağlantıyı kaldırıp yeniden bağlayabilirsin. Yerel oynama süresi korunur.
+Gönderim başarısız olursa süre bilgisayarında kalır. **Gönder** düğmesiyle yeniden deneyebilirsin. Oturumun süresi dolarsa aynı kaydı yeni bir HAR dosyasıyla tekrar bağla.
 
-HowLongToBeat kapalıyken veya bağlantı eklenmemişken yerel takip çalışır. Windows’ta canlı hesapla senkronizasyon ve RAM/CPU ölçümü henüz yapılmadı.
+## Kaynaktan derleme
 
-## Geliştirme kontrolleri
-
-```text
-cargo test --locked
-cargo check --locked --features check-win
-```
-
-İkinci komut, Linux’ta da Win32 çağrılarının tiplerini kontrol eder. Windows derlemesi ve çalıştırma testleri ayrıca gerekir.
+Windows’ta Rust ve Visual Studio Build Tools’un C++ masaüstü araçlarıyla `build-windows.cmd` dosyasını çalıştır. Uygulama `dist\OyunSaat.exe` konumuna yazılır.
