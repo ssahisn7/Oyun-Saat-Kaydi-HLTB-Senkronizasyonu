@@ -3,7 +3,7 @@ mod dialog;
 mod gfx;
 mod network;
 
-use crate::{hltb, model::{self, Game, Link, Store}};
+use crate::{hltb, model::{self, Game, Link, Store, WindowRect}};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -15,7 +15,8 @@ use std::sync::{mpsc::{self, Receiver}, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT},
+    Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT,
+        GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST},
     System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Registry::*, SystemInformation::GetLocalTime,
         WindowsProgramming::QueryUnbiasedInterruptTime, Threading::*},
     Storage::FileSystem::*,
@@ -47,6 +48,12 @@ const LINK_HAR: usize = 109;
 const SET_ICON: usize = 110;
 const RESET_ICON: usize = 111;
 const LIST_ID: usize = 200;
+const WINDOW_STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+const BUTTONS: [(usize, &str); 8] = [
+    (ADD, "+ Oyun ekle"), (RENAME, "Adı değiştir"), (SET_ICON, "Simge seç…"),
+    (LINK, "HLTB bağla"), (SYNC, "Gönder"), (UNLINK, "Bağlantıyı kes"),
+    (SITE, "Siteyi aç"), (RESET_ICON, "Varsayılan kapak"),
+];
 const BROWSER_PROFILE: &str = "hltb-browser";
 const POLL_MS: u32 = 3_000;
 const CHECKPOINT_MS: u64 = 30_000;
@@ -68,6 +75,7 @@ struct App {
     saved: u64,
     retry_at: u64,
     dirty: bool,
+    sizing: bool,
     activity: String,
     sync: Option<Receiver<Vec<SyncResult>>>,
     linking: Option<Receiver<Result<PendingLink, String>>>,
@@ -187,7 +195,7 @@ impl App {
         let now = awake_ms();
         Ok(Self {
             store, dir, window: null_mut(), list: null_mut(), reset_btn: null_mut(),
-            started: now, saved: now, retry_at: 0, dirty: false,
+            started: now, saved: now, retry_at: 0, dirty: false, sizing: false,
             activity: "Takip açık".into(), sync: None, linking: None,
             ui: None, cover_rx: None, cover_attempted: HashSet::new(),
         })
@@ -877,11 +885,20 @@ fn tray_data(window: HWND) -> NOTIFYICONDATAW {
     }
 }
 
+/// The app icon embedded by build.rs (resource id 1), at the given size; falls back to
+/// the stock application icon. LR_SHARED: the system owns the handle, so repeated calls do not leak.
+fn app_icon(size: i32) -> HICON {
+    let icon = unsafe {
+        LoadImageW(GetModuleHandleW(null()), 1 as _, IMAGE_ICON, size, size, LR_DEFAULTCOLOR | LR_SHARED)
+    };
+    if icon.is_null() { unsafe { LoadIconW(null_mut(), IDI_APPLICATION) } } else { icon as HICON }
+}
+
 fn tray(window: HWND, operation: u32) -> bool {
     let mut data = tray_data(window);
     data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     data.uCallbackMessage = TRAY;
-    data.hIcon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+    data.hIcon = app_icon(unsafe { GetSystemMetrics(SM_CXSMICON) });
     let title = wide(TITLE);
     data.szTip[..title.len()].copy_from_slice(&title);
     unsafe { Shell_NotifyIconW(operation, &data) != 0 }
@@ -899,8 +916,9 @@ fn notify_background(window: HWND) {
 }
 
 fn show(window: HWND) {
+    let maximized = app(|app| app.store.window.is_some_and(|r| r.maximized)).unwrap_or(false);
     unsafe {
-        ShowWindow(window, SW_RESTORE);
+        ShowWindow(window, if maximized { SW_SHOWMAXIMIZED } else { SW_RESTORE });
         SetForegroundWindow(window);
     }
     app(|app| app.refresh());
@@ -1008,11 +1026,91 @@ fn command(window: HWND, id: usize) {
     }
 }
 
+fn outer_size(w: i32, h: i32) -> (i32, i32) {
+    let mut rc = RECT { left: 0, top: 0, right: w, bottom: h };
+    unsafe { AdjustWindowRectEx(&mut rc, WINDOW_STYLE, 0, 0); }
+    (rc.right - rc.left, rc.bottom - rc.top)
+}
+
+fn monitor_info(rc: &RECT) -> Option<MONITORINFO> {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let monitor = unsafe { MonitorFromRect(rc, MONITOR_DEFAULTTONEAREST) };
+    (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info)
+}
+
+fn startup_rect(saved: Option<WindowRect>) -> WindowRect {
+    if let Some(r) = saved {
+        let rc = RECT { left: r.x, top: r.y, right: r.x.saturating_add(r.w.max(1)),
+            bottom: r.y.saturating_add(r.h.max(1)) };
+        if let Some(info) = monitor_info(&rc) {
+            let a = info.rcWork;
+            return r.clamp_to_work_area((a.left, a.top, a.right, a.bottom),
+                outer_size(gfx::MIN_W, gfx::MIN_H));
+        }
+    }
+    let (w, h) = outer_size(gfx::CLIENT_W, gfx::CLIENT_H);
+    WindowRect { x: CW_USEDEFAULT, y: CW_USEDEFAULT, w, h, maximized: false }
+}
+
+fn save_placement(window: HWND) {
+    if unsafe { IsIconic(window) != 0 || IsWindowVisible(window) == 0 } {
+        return;
+    }
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default()
+    };
+    if unsafe { GetWindowPlacement(window, &mut placement) } == 0 {
+        return;
+    }
+    // rcNormalPosition uses workspace coordinates for top-level non-tool windows.
+    let rc = placement.rcNormalPosition;
+    let Some(info) = monitor_info(&rc) else { return };
+    let rect = WindowRect {
+        x: rc.left + (info.rcWork.left - info.rcMonitor.left),
+        y: rc.top + (info.rcWork.top - info.rcMonitor.top),
+        w: rc.right - rc.left, h: rc.bottom - rc.top,
+        maximized: unsafe { IsZoomed(window) != 0 },
+    };
+    app(|app| {
+        if app.store.window != Some(rect) {
+            app.store.window = Some(rect);
+            app.dirty = true;
+            app.save_and_report();
+        }
+    });
+}
+
+fn client_layout(window: HWND) -> gfx::Layout {
+    let mut rc = RECT::default();
+    unsafe { GetClientRect(window, &mut rc); }
+    gfx::Layout::new(rc.right, rc.bottom)
+}
+
+fn resize_ui(window: HWND) {
+    let layout = client_layout(window);
+    let controls = std::iter::once((LIST_ID, layout.list))
+        .chain(BUTTONS.map(|(id, _)| id).into_iter().zip(layout.buttons));
+    unsafe {
+        let mut batch = BeginDeferWindowPos((BUTTONS.len() + 1) as i32);
+        for (id, r) in controls {
+            if batch.is_null() { break; }
+            let child = GetDlgItem(window, id as i32);
+            batch = DeferWindowPos(batch, child, null_mut(), r.x, r.y, r.w, r.h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+        }
+        if !batch.is_null() { EndDeferWindowPos(batch); }
+        InvalidateRect(window, null(), 0);
+        let list = GetDlgItem(window, LIST_ID as i32);
+        if !list.is_null() { InvalidateRect(list, null(), 0); }
+    }
+}
+
 fn make_ui(window: HWND) {
-    let create = |class: &str, text: &str, flags: u32, id: usize, x: i32, y: i32, width: i32, height: i32| {
+    let layout = client_layout(window);
+    let create = |class: &str, text: &str, flags: u32, id: usize, r: gfx::Rect| {
         unsafe {
             CreateWindowExW(0, wide(class).as_ptr(), wide(text).as_ptr(),
-                WS_CHILD | WS_VISIBLE | flags, x, y, width, height, window, id as HMENU,
+                WS_CHILD | WS_VISIBLE | flags, r.x, r.y, r.w, r.h, window, id as HMENU,
                 GetModuleHandleW(null()), null())
         }
     };
@@ -1021,20 +1119,12 @@ fn make_ui(window: HWND) {
         "",
         WS_VSCROLL | WS_TABSTOP | LBS_OWNERDRAWFIXED as u32 | LBS_NOINTEGRALHEIGHT as u32 | LBS_NOTIFY as u32,
         LIST_ID,
-        gfx::LIST_X,
-        gfx::LIST_Y,
-        gfx::LIST_W,
-        gfx::LIST_H,
+        layout.list,
     );
-    let btn_style = WS_TABSTOP | BS_OWNERDRAW as u32;
-    create("BUTTON", "+ Oyun ekle", btn_style, ADD, 14, gfx::BUTTON_Y, 116, 34);
-    create("BUTTON", "Adı değiştir", btn_style, RENAME, 136, gfx::BUTTON_Y, 104, 34);
-    create("BUTTON", "Simge seç…", btn_style, SET_ICON, 246, gfx::BUTTON_Y, 96, 34);
-    create("BUTTON", "HLTB bağla", btn_style, LINK, 348, gfx::BUTTON_Y, 100, 34);
-    create("BUTTON", "Gönder", btn_style, SYNC, 454, gfx::BUTTON_Y, 80, 34);
-    create("BUTTON", "Bağlantıyı kes", btn_style, UNLINK, 540, gfx::BUTTON_Y, 122, 34);
-    create("BUTTON", "Siteyi aç", btn_style, SITE, 668, gfx::BUTTON_Y, 78, 34);
-    let reset_btn = create("BUTTON", "Varsayılan kapak", btn_style, RESET_ICON, 606, gfx::STATUS_Y, 140, 26);
+    for ((id, label), rect) in BUTTONS.into_iter().zip(layout.buttons) {
+        create("BUTTON", label, WS_TABSTOP | BS_OWNERDRAW as u32, id, rect);
+    }
+    let reset_btn = unsafe { GetDlgItem(window, RESET_ICON as i32) };
 
     app(|app| {
         app.window = window;
@@ -1047,6 +1137,30 @@ fn make_ui(window: HWND) {
 unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         INSTANCE_VERSION => INSTANCE_GENERATION as LRESULT,
+        WM_GETMINMAXINFO if l != 0 => {
+            let info = unsafe { &mut *(l as *mut MINMAXINFO) };
+            let (x, y) = outer_size(gfx::MIN_W, gfx::MIN_H);
+            info.ptMinTrackSize = POINT { x, y };
+            0
+        }
+        WM_ENTERSIZEMOVE => {
+            app(|app| app.sizing = true);
+            0
+        }
+        WM_EXITSIZEMOVE => {
+            app(|app| app.sizing = false);
+            save_placement(window);
+            0
+        }
+        WM_SIZE => {
+            if w as u32 != SIZE_MINIMIZED {
+                resize_ui(window);
+                if !app(|app| app.sizing).unwrap_or(true) {
+                    save_placement(window);
+                }
+            }
+            0
+        }
         WM_CREATE => {
             make_ui(window);
             unsafe { SetTimer(window, 1, POLL_MS, None); }
@@ -1312,25 +1426,24 @@ pub fn run() {
         Ok(state) => state,
         Err(error) => return info(null_mut(), &format!("Oyun Saat verileri açılamadı. {error}")),
     };
+    let rect = startup_rect(state.store.window);
     APP.with(|app| *app.borrow_mut() = Some(state));
     TASKBAR_CREATED.get_or_init(|| unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) });
     let class = wide(CLASS);
     let instance = unsafe { GetModuleHandleW(null()) };
-    let definition = WNDCLASSW {
+    let definition = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(window_proc), hInstance: instance,
         lpszClassName: class.as_ptr(),
         hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
-        hIcon: unsafe { LoadIconW(null_mut(), IDI_APPLICATION) },
+        hIcon: app_icon(unsafe { GetSystemMetrics(SM_CXICON) }),
+        hIconSm: app_icon(unsafe { GetSystemMetrics(SM_CXSMICON) }),
         hbrBackground: null_mut(),
         ..unsafe { zeroed() }
     };
-    if unsafe { RegisterClassW(&definition) } == 0 { return info(null_mut(), "Pencere kaydedilemedi."); }
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    let mut rect = RECT { left: 0, top: 0, right: gfx::CLIENT_W, bottom: gfx::CLIENT_H };
-    unsafe { AdjustWindowRectEx(&mut rect, style, 0, 0); }
+    if unsafe { RegisterClassExW(&definition) } == 0 { return info(null_mut(), "Pencere kaydedilemedi."); }
     let window = unsafe { CreateWindowExW(0, class.as_ptr(), wide(TITLE).as_ptr(),
-        style, CW_USEDEFAULT, CW_USEDEFAULT,
-        rect.right - rect.left, rect.bottom - rect.top, null_mut(), null_mut(), instance, null()) };
+        WINDOW_STYLE, rect.x, rect.y, rect.w, rect.h, null_mut(), null_mut(), instance, null()) };
     if window.is_null() { return info(null_mut(), "Pencere oluşturulamadı."); }
     let in_tray = tray(window, NIM_ADD);
     if !std::env::args_os().any(|arg| arg == "--tray") || !in_tray {

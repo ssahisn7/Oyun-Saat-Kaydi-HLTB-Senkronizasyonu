@@ -7,6 +7,29 @@ pub const MAX_CUSTOM_ICON_DIM: u32 = 8192;
 #[derive(Default, Deserialize, Serialize)]
 pub struct Store {
     pub games: Vec<Game>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowRect>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct WindowRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+impl WindowRect {
+    pub fn clamp_to_work_area(mut self, (left, top, right, bottom): (i32, i32, i32, i32),
+        (min_w, min_h): (i32, i32)) -> Self {
+        self.w = self.w.max(min_w).min(right - left);
+        self.h = self.h.max(min_h).min(bottom - top);
+        self.x = self.x.clamp(left, right - self.w);
+        self.y = self.y.clamp(top, bottom - self.h);
+        self
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -210,6 +233,34 @@ mod tests {
         out.extend_from_slice(&height.to_be_bytes());
         out.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
         out
+    }
+
+    #[test]
+    fn window_is_optional_and_maximized_defaults_to_false() {
+        let legacy: Store = serde_json::from_str(r#"{"games":[]}"#).unwrap();
+        assert_eq!(legacy.window, None);
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), r#"{"games":[]}"#);
+        let saved: Store = serde_json::from_str(
+            r#"{"games":[],"window":{"x":-42,"y":20,"w":800,"h":640}}"#).unwrap();
+        assert!(!saved.window.unwrap().maximized);
+        let loaded: Store = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(loaded.window, saved.window);
+    }
+
+    #[test]
+    fn window_fits_negative_monitor_and_preserves_maximized() {
+        let rect = WindowRect { x: 1500, y: -80, w: 800, h: 1200, maximized: true };
+        let area = (-1920, 40, 0, 1080);
+        let fit = rect.clamp_to_work_area(area, (400, 400));
+        assert_eq!(fit, WindowRect { x: -800, y: 40, h: 1040, ..rect });
+        assert_eq!(fit.clamp_to_work_area(area, (400, 400)), fit);
+    }
+
+    #[test]
+    fn window_enforces_minimum_unless_work_area_is_smaller() {
+        let rect = WindowRect { x: -500, y: 5000, w: 1, h: -1, maximized: false };
+        let fit = rect.clamp_to_work_area((40, 0, 340, 900), (400, 400));
+        assert_eq!(fit, WindowRect { x: 40, y: 500, w: 300, h: 400, ..rect });
     }
 
     #[test]

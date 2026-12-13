@@ -18,3 +18,8 @@ fn main() {
     let _ = windows::run as fn();
     eprintln!("Oyun Saat bu sürümde Windows için hazırlanmıştır.");
 }
+
+// Exercise the same geometry without linking Win32 on the host.
+#[cfg(all(test, not(any(windows, feature = "check-win"))))]
+#[path = "windows/gfx/layout.rs"]
+mod layout;

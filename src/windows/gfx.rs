@@ -40,20 +40,9 @@ const PIXEL_FORMAT_32BPP_ARGB: i32 =
 const PIXEL_FORMAT_32BPP_PARGB: i32 =
     (11 | (32 << 8) | PixelFormatAlpha | PixelFormatPAlpha | PixelFormatGDI) as i32;
 
-pub const CLIENT_W: i32 = 760;
-const HERO_Y: i32 = 46;
-const HERO_H: i32 = 366;
-const STATS_H: i32 = 92;
-// The stats cards sit translucently on the bottom of the hero image.
-const STATS_Y: i32 = HERO_Y + HERO_H - STATS_H - 14;
-pub const BUTTON_Y: i32 = LIST_Y + LIST_H + 9;
-pub const STATUS_Y: i32 = BUTTON_Y + 44;
-pub const CLIENT_H: i32 = STATUS_Y + 38;
-pub const LIST_X: i32 = 15;
-pub const LIST_Y: i32 = HERO_Y + HERO_H + 9;
-pub const LIST_W: i32 = 730;
-pub const LIST_H: i32 = 214;
-pub const ROW_H: i32 = 60;
+mod layout;
+pub use layout::*;
+
 pub const THUMB_BOX: i32 = 48;
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
@@ -591,162 +580,98 @@ impl UiResources {
             SetBkMode(dc, TRANSPARENT as i32);
             fill_solid(dc, 0, 0, w, h, CREAM);
 
-            // 1. Header strip: pixel stopwatch icon + title + version + tracking badge
-            draw_pixel_stopwatch(dc, 14, 10);
-            draw_text_rect(
-                dc,
-                self.font_title,
-                INK,
-                "Oyun Saat",
-                42,
-                8,
-                156,
-                34,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            draw_text_rect(
-                dc,
-                self.font_ver,
-                MUTED,
-                concat!("v", env!("CARGO_PKG_VERSION")),
-                160,
-                13,
-                220,
-                34,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-
-            // Right-side header tracking indicator
-            let (badge_dot, badge_text) = if any_running {
-                (DOT_GREEN, "Oyun kaydediliyor")
-            } else {
-                (DOT_GREEN, "Takip açık")
+            let layout = Layout::new(w, h);
+            let label = |r: Rect, font, color, text: &str| {
+                draw_text_rect(dc, font, color, text, r.x, r.y, r.right(), r.bottom(),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             };
-            draw_dot(dc, w - 166, 17, 10, badge_dot, INK);
-            draw_text_rect(
-                dc,
-                self.font_status,
-                INK,
-                badge_text,
-                w - 150,
-                10,
-                w - 14,
-                34,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
+            draw_pixel_stopwatch(dc, layout.header.x, layout.header.y + 10);
+            label(layout.title, self.font_title, INK, "Oyun Saat");
+            label(layout.version, self.font_ver, MUTED, concat!("v", env!("CARGO_PKG_VERSION")));
+            let mut badge = layout.badge;
+            draw_dot(dc, badge.x, badge.y + 7, 10, DOT_GREEN, INK);
+            badge.x += 16;
+            badge.w -= 16;
+            label(badge, self.font_status, INK, if any_running { "Oyun kaydediliyor" } else { "Takip açık" });
 
-            // 2. Hero navy panel with retro notched orange pixel frame
-            let hx = 14;
-            let hy = HERO_Y;
-            let hw = CLIENT_W - 28;
-            fill_solid(dc, hx, hy, hw, HERO_H, NAVY);
+            let hero = layout.hero;
+            fill_solid(dc, hero.x, hero.y, hero.w, hero.h, NAVY);
             if let Some((bmp, bw, bh)) = self.hero_bmp {
                 let mem = CreateCompatibleDC(dc);
                 if !mem.is_null() {
                     let old = SelectObject(mem, bmp);
+                    // The panel is always at least as wide as the 2:1 source.
+                    let crop_h = ((bw * hero.h + hero.w / 2) / hero.w).clamp(1, bh);
                     SetStretchBltMode(dc, COLORONCOLOR as i32);
-                    StretchBlt(dc, hx, hy, bw * 2, bh * 2, mem, 0, 0, bw, bh, SRCCOPY);
+                    StretchBlt(dc, hero.x, hero.y, hero.w, hero.h,
+                        mem, 0, (bh - crop_h) / 2, bw, crop_h, SRCCOPY);
                     SelectObject(mem, old);
                     DeleteDC(mem);
                 }
             }
+            draw_notched_hero_frame(dc, hero.x, hero.y, hero.w, hero.h);
+            let panel = layout.text;
+            alpha_fill(dc, panel.x, panel.y, panel.w, panel.h, NAVY, 150);
+            if let Some(r) = layout.eyebrow {
+                label(r, self.font_eyebrow, if any_running { MINT } else { PEACH }, eyebrow);
+            }
+            let font = if layout.name.h < 30 { self.font_row_name } else { self.font_hero_name };
+            label(layout.name, font, CREAM, hero_name);
+            let clock = layout.clock;
+            draw_seven_segment_clock(dc, hero_time, clock.x, clock.y, clock.w, clock.h);
+            self.draw_stats(dc, &layout, games, today);
 
-            draw_notched_hero_frame(dc, hx, hy, hw, HERO_H);
-            alpha_fill(dc, hx + 12, hy + 32, 276, 168, NAVY, 150);
-
-            // Left hero text + 7-segment HH:MM:SS counter
-            let text_left = hx + 22;
-            let text_right = hx + 278;
-            let eyebrow_color = if any_running { MINT } else { PEACH };
-            draw_text_rect(
-                dc,
-                self.font_eyebrow,
-                eyebrow_color,
-                eyebrow,
-                text_left,
-                hy + 44,
-                text_right,
-                hy + 66,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            draw_text_rect(
-                dc,
-                self.font_hero_name,
-                CREAM,
-                hero_name,
-                text_left,
-                hy + 68,
-                text_right,
-                hy + 106,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-            draw_seven_segment_clock(dc, hero_time, text_left, hy + 124, text_right - text_left, 64);
-
-            self.draw_stats(dc, games, today);
-
-            // 3. List outer border (or empty state)
-            draw_rect_border(dc, LIST_X - 1, LIST_Y - 1, LIST_W + 2, LIST_H + 2, DIVIDER);
+            let list = layout.list;
+            draw_rect_border(dc, list.x - 1, list.y - 1, list.w + 2, list.h + 2, DIVIDER);
             if games.is_empty() {
-                fill_solid(dc, LIST_X, LIST_Y, LIST_W, LIST_H, SURFACE);
-                draw_text_rect(
-                    dc,
-                    self.font_row_name,
-                    MUTED,
+                fill_solid(dc, list.x, list.y, list.w, list.h, SURFACE);
+                draw_text_rect(dc, self.font_row_name, MUTED,
                     "Henüz oyun eklenmedi.\nAşağıdaki + Oyun ekle düğmesiyle oyunun .exe dosyasını seç.",
-                    LIST_X + 24,
-                    LIST_Y + 64,
-                    LIST_X + LIST_W - 24,
-                    LIST_Y + LIST_H - 40,
-                    DT_CENTER | DT_NOPREFIX,
-                );
+                    list.x + 24, list.y + list.h / 2 - 40, list.right() - 24, list.bottom(),
+                    DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
             }
 
-            // 4. Bottom status strip (left of the "Varsayılan kapak" button)
-            draw_dot(dc, 16, STATUS_Y + 9, 8, if any_running { DOT_GREEN } else { ORANGE }, INK);
-            draw_text_rect(
-                dc,
-                self.font_status,
-                INK,
-                activity,
-                32,
-                STATUS_Y,
-                596,
-                STATUS_Y + 26,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
+            let mut status = layout.status;
+            draw_dot(dc, status.x + 2, status.y + 9, 8, if any_running { DOT_GREEN } else { ORANGE }, INK);
+            status.x += 18;
+            status.w -= 18;
+            label(status, self.font_status, INK, activity);
 
             BitBlt(hdc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
         }
     }
 
-    fn draw_stats(&self, dc: HDC, games: &[Game], today: model::LocalDay) {
-        let y = STATS_Y;
+    fn draw_stats(&self, dc: HDC, layout: &Layout, games: &[Game], today: model::LocalDay) {
+        let Some(card) = layout.total else { return };
         let left = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-        for (x, width) in [(28, 190), (CLIENT_W - 28 - 262, 262)] {
-            alpha_fill(dc, x, y, width, STATS_H, SURFACE, 200);
-            draw_rect_border_thick(dc, x, y, width, STATS_H, NAVY, 2);
+        for r in [layout.total, layout.weekly].into_iter().flatten() {
+            alpha_fill(dc, r.x, r.y, r.w, r.h, SURFACE, 200);
+            draw_rect_border_thick(dc, r.x, r.y, r.w, r.h, NAVY, 2);
         }
         let total = games.iter().map(|g| g.played_ms).fold(0, u64::saturating_add);
-        draw_text_rect(dc, self.font_eyebrow, MUTED, "Toplam", 40, y + 9, 210, y + 32, left);
+        draw_text_rect(dc, self.font_eyebrow, MUTED, "Toplam", card.x + 12, card.y + 9,
+            card.right() - 8, card.y + 32, left);
         draw_text_rect(dc, self.font_row_name, INK, &model::format_hours_minutes(total),
-            40, y + 33, 212, y + 74, left);
+            card.x + 12, card.y + 33, card.right() - 6, card.bottom() - 8, left);
 
+        let Some(chart) = layout.weekly else { return };
+        let y = chart.y;
         let days = model::last_7_days(today);
         let totals = model::weekly_totals(games, &days);
         let week = totals.iter().copied().fold(0, u64::saturating_add);
         let caption = format!("Bu hafta: {}", model::format_hours_minutes(week));
-        draw_text_rect(dc, self.font_eyebrow, INK, &caption, CLIENT_W - 28 - 250, y + 4, CLIENT_W - 34, y + 25, left);
+        draw_text_rect(dc, self.font_eyebrow, INK, &caption, chart.x + 12, y + 4, chart.right() - 6, y + 25, left);
 
         let peak = totals.into_iter().max().unwrap_or(0).max(1);
         for (i, ms) in totals.into_iter().enumerate() {
-            let center = CLIENT_W - 28 - 262 + 23 + i as i32 * 36;
+            let center = chart.x + 23 + i as i32 * 36;
             let height = if ms == 0 { 3 } else { (u128::from(ms) * 39 / u128::from(peak)).max(6) as i32 };
             let bottom = y + 67;
             let color = if i == 6 { ORANGE } else { MINT };
             unsafe { fill_solid(dc, center - 12, bottom - height, 24, height, color); }
             draw_rect_border(dc, center - 12, bottom - height, 24, height, NAVY);
             draw_text_rect(dc, self.font_status, INK, days[i].weekday(), center - 18,
-                bottom + 1, center + 18, y + STATS_H - 3, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+                bottom + 1, center + 18, chart.bottom() - 3, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
         }
     }
 
@@ -828,9 +753,10 @@ impl UiResources {
             draw_dot(dc, name_left, (rh - 10) / 2, 10, DOT_GREEN, INK);
             name_left += 16;
         }
-        let time_x = rw - 285;
-        let pill_w = 132;
+        let pill_w = if rw >= 480 { 132 } else { 0 };
         let pill_x = rw - pill_w - 14;
+        let time_right = if pill_w > 0 { pill_x - 12 } else { rw - 14 };
+        let time_x = time_right - 127;
         let pill_y = (rh - 28) / 2;
         let time_text = model::format_ms(game.played_ms);
 
@@ -852,31 +778,33 @@ impl UiResources {
             &time_text,
             time_x,
             6,
-            pill_x - 12,
+            time_right,
             rh - 6,
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
 
-        let (pill_bg, pill_border, pill_text, pill_fg) = match &game.hltb {
-            Some(link) if link.target(game.played_ms) > link.confirmed_seconds => {
-                (PILL_PENDING_BG, PILL_PENDING_BORDER, "Gönderim bekliyor", INK)
-            }
-            Some(_) => (PILL_LINKED_BG, PILL_LINKED_BORDER, "HLTB bağlı", INK),
-            None => (SURFACE, INK, "HLTB bağla", INK),
-        };
-        unsafe { fill_solid(dc, pill_x, pill_y, pill_w, 28, pill_bg); }
-        draw_rect_border(dc, pill_x, pill_y, pill_w, 28, pill_border);
-        draw_text_rect(
-            dc,
-            self.font_pill,
-            pill_fg,
-            pill_text,
-            pill_x + 4,
-            pill_y,
-            pill_x + pill_w - 4,
-            pill_y + 28,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
+        if pill_w > 0 {
+            let (pill_bg, pill_border, pill_text, pill_fg) = match &game.hltb {
+                Some(link) if link.target(game.played_ms) > link.confirmed_seconds => {
+                    (PILL_PENDING_BG, PILL_PENDING_BORDER, "Gönderim bekliyor", INK)
+                }
+                Some(_) => (PILL_LINKED_BG, PILL_LINKED_BORDER, "HLTB bağlı", INK),
+                None => (SURFACE, INK, "HLTB bağla", INK),
+            };
+            unsafe { fill_solid(dc, pill_x, pill_y, pill_w, 28, pill_bg); }
+            draw_rect_border(dc, pill_x, pill_y, pill_w, 28, pill_border);
+            draw_text_rect(
+                dc,
+                self.font_pill,
+                pill_fg,
+                pill_text,
+                pill_x + 4,
+                pill_y,
+                pill_x + pill_w - 4,
+                pill_y + 28,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
 
         unsafe {
             BitBlt(dis.hDC, rc.left, rc.top, rw, rh, dc, 0, 0, SRCCOPY);
@@ -1145,7 +1073,8 @@ fn draw_seven_segment_clock(dc: HDC, text: &str, x: i32, y: i32, max_w: i32, h: 
     let gap = if digit_count > 10 { 2 } else { 6 };
     let colon_w = 10;
     let total_gaps = (bytes.len() as i32 - 1).max(0) * gap;
-    let digit_w = ((max_w - colon_count * colon_w - total_gaps) / digit_count).clamp(8, 34);
+    let max_digit_w = (h * 2 / 3).clamp(8, 34);
+    let digit_w = ((max_w - colon_count * colon_w - total_gaps) / digit_count).clamp(8, max_digit_w);
     let thick = (digit_w / 5).clamp(2, 7);
 
     unsafe {

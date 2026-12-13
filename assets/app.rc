@@ -1,0 +1,2 @@
+// Uygulama simgesi (kimlik 1). Değişirse: windres ile app-res.o (GNU) ve app.res (MSVC) yeniden üretilir.
+1 ICON "app.ico"
