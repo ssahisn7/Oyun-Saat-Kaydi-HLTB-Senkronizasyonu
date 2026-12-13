@@ -20,9 +20,11 @@ use windows_sys::Win32::{
     UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::IsWindowEnabled, Shell::*, WindowsAndMessaging::*},
 };
 
-const TITLE: &str = "Oyun Saat";
+const TITLE: &str = concat!("Oyun Saat ", env!("CARGO_PKG_VERSION"));
 const CLASS: &str = "OyunSaat.Main";
 const TRAY: u32 = WM_APP + 1;
+const INSTANCE_VERSION: u32 = WM_APP + 40;
+const INSTANCE_GENERATION: usize = 2;
 const OPEN: usize = 100;
 const ADD: usize = 101;
 const LINK: usize = 102;
@@ -665,6 +667,7 @@ fn make_ui(window: HWND) {
 
 unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        INSTANCE_VERSION => INSTANCE_GENERATION as LRESULT,
         WM_CREATE => {
             make_ui(window);
             unsafe { SetTimer(window, 1, POLL_MS, None); }
@@ -742,18 +745,75 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
     }
 }
 
-pub fn run() {
+fn instance_lock() -> io::Result<(Handle, bool)> {
     let mutex = unsafe { CreateMutexW(null(), 0, wide("Local\\OyunSaat.SingleInstance").as_ptr()) };
     if mutex.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let existing = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    Ok((Handle(mutex), existing))
+}
+
+fn resolve_running_instance() -> bool {
+    let window = unsafe { FindWindowW(wide(CLASS).as_ptr(), null()) };
+    if window.is_null() {
+        info(null_mut(), "Oyun Saat zaten çalışıyor veya başlatılıyor.");
+        return false;
+    }
+    let mut generation = 0;
+    let answered = unsafe {
+        SendMessageTimeoutW(window, INSTANCE_VERSION, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            1_000, &mut generation)
+    };
+    if answered == 0 {
+        info(null_mut(), "Açık Oyun Saat yanıt vermedi. Sistem tepsisinden Çıkış yapıp tekrar dene.");
+        return false;
+    }
+    if generation >= INSTANCE_GENERATION {
+        unsafe { PostMessageW(window, WM_COMMAND, OPEN, 0); }
+        return false;
+    }
+
+    let mut process_id = 0;
+    unsafe { GetWindowThreadProcessId(window, &mut process_id); }
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, process_id) };
+    if process.is_null() {
+        info(null_mut(), "Eski Oyun Saat’i sistem tepsisinden kapatıp yeni sürümü tekrar aç.");
+        return false;
+    }
+    let process = Handle(process);
+    let question = "Oyun Saat’in eski sürümü sistem tepsisinde açık. Süreleri kaydedip eski sürümü kapatalım ve yeni sürümü açalım mı?";
+    let answer = unsafe {
+        MessageBoxW(null_mut(), wide(question).as_ptr(), wide(TITLE).as_ptr(),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_SETFOREGROUND)
+    };
+    if answer != IDYES {
+        return false;
+    }
+    unsafe { PostMessageW(window, WM_COMMAND, QUIT, 0); }
+    if unsafe { WaitForSingleObject(process.0, 5_000) } == WAIT_OBJECT_0 {
+        return true;
+    }
+    info(null_mut(), "Eski Oyun Saat henüz kapanmadı. Sistem tepsisinden Çıkış yapıp yeni sürümü tekrar aç.");
+    false
+}
+
+pub fn run() {
+    let Ok((mutex, existing)) = instance_lock() else {
         return info(null_mut(), "Oyun Saat başlatılamadı.");
-    }
-    let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-    let _mutex = Handle(mutex);
-    if already_exists {
-        let window = unsafe { FindWindowW(wide(CLASS).as_ptr(), null()) };
-        if !window.is_null() { unsafe { PostMessageW(window, WM_COMMAND, OPEN, 0); } }
-        return;
-    }
+    };
+    let _mutex = if existing {
+        drop(mutex);
+        if !resolve_running_instance() {
+            return;
+        }
+        match instance_lock() {
+            Ok((mutex, false)) => mutex,
+            _ => return info(null_mut(), "Yeni Oyun Saat için yeniden açmayı dene."),
+        }
+    } else {
+        mutex
+    };
     let state = match App::open() {
         Ok(state) => state,
         Err(error) => return info(null_mut(), &format!("Oyun Saat verileri açılamadı. {error}")),

@@ -12,6 +12,8 @@ Oyun Saat, Windows’ta oyun sürelerini arka planda kaydeder. Bunun asıl amac�
 
 Kısayol önce bir CMD dosyası veya launcher açıyorsa, oyunun kendisini seç. Oyun açıkken **Görev Yöneticisi → Ayrıntılar** bölümünde oyun işlemine sağ tıkla ve **Dosya konumunu aç** seçeneğini kullan.
 
+Yeni sürüm açılırken eski sürüm sistem tepsisindeyse uygulama geçiş için onay ister. Açık sürümü pencere başlığında görebilirsin.
+
 Geliştirme sürümünde listeden oyunu seçip **Adı değiştir…** ile görünen adı düzenleyebilirsin. Adı boş bırakırsan dosya adı görünür.
 
 ## HowLongToBeat (isteğe bağlı)
