@@ -2,7 +2,7 @@
 
 Oyun Saat, Windows’ta oyun sürelerini arka planda kaydeder. Bunun asıl amacı gayri resmi edindiğin oyunların sürelerini kaydetmek. Uygulama sistem tepsisinde çalışır ve süreleri bilgisayarında saklar.
 
-Boştayken de arka planda oyun takip ederken de 3,3–3,5 MB RAM kullanır.
+v0.2.2’de boştayken de arka planda oyun takip ederken de 3,3–3,5 MB RAM kullanıldığı ölçüldü; yeni arayüzde henüz ölçülmedi.
 
 **[Windows için v0.2.2 sürümünü indir](https://github.com/ssahisn7/Oyun-Saat-Kaydi-HLTB-Senkronizasyonu/releases/download/v0.2.2/OyunSaat-0.2.2-windows-x64.zip)**
 
@@ -10,15 +10,15 @@ ZIP’i bir klasöre çıkar, `OyunSaat.exe` ile `WebView2Loader.dll` aynı klas
 
 ## Kullanım
 
-1. `OyunSaat.exe` dosyasını aç ve **Oyun ekle…** ile oyunun `.exe` dosyasını seç.
+1. `OyunSaat.exe` dosyasını aç ve **+ Oyun ekle** ile oyunun `.exe` dosyasını seç.
 2. Oyunu her zamanki kısayolundan başlat. Sayaç oyun açıldığında başlar, kapandığında durur.
 3. Pencereyi kapatınca takip sistem tepsisinde sürer ve Windows bildirimi görünür. Uygulamayı tamamen kapatmak için tepsi menüsünden **Çıkış**’ı seç.
+
+Yeni retro arayüzde aktif/seçili oyunun sayacı üst panelde görünür. Listede kapak görseli olarak özel PNG simge, bağlıysa HowLongToBeat kapağı veya `.exe` simgesi gösterilir. Listeden oyunu seçip **Adı değiştir** ile görünen adı düzenleyebilir, **Simge seç…** ile özel PNG simge atayabilir ya da **Varsayılan kapak** (veya satıra sağ tıklama menüsü) ile varsayılan kapağa dönebilirsin. Adı boş bırakırsan dosya adı görünür.
 
 Kısayol önce bir CMD dosyası veya launcher açıyorsa, oyunun kendisini seç. Oyun açıkken **Görev Yöneticisi → Ayrıntılar** bölümünde oyun işlemine sağ tıkla ve **Dosya konumunu aç** seçeneğini kullan.
 
 Yeni sürüm açılırken eski sürüm sistem tepsisindeyse uygulama geçiş için onay ister. Açık sürümü pencere başlığında görebilirsin.
-
-Geliştirme sürümünde listeden oyunu seçip **Adı değiştir…** ile görünen adı düzenleyebilirsin. Adı boş bırakırsan dosya adı görünür.
 
 ## HowLongToBeat (isteğe bağlı)
 
@@ -26,12 +26,12 @@ Oyun Saat, eşleştirdiğin profil kaydına bağlantıdan sonraki oynama süreni
 
 ### Geliştirme sürümünde bağlantı
 
-1. Oyun Saat’te oyunu seç ve **HLTB bağla…** düğmesine bas.
+1. Oyun Saat’te oyunu seç ve **HLTB bağla** düğmesine bas.
 2. İlk bağlantıda HowLongToBeat’e giriş yap. Profilinde oyunun **Düzenle** sayfasını aç.
 3. **Bu kaydı bağla** düğmesine basıp gösterilen oyun adını ve süreyi onayla.
 
-Giriş penceresi Microsoft Edge WebView2 Runtime’ı kullanır. Windows ZIP paketini açıp `OyunSaat.exe` ile `WebView2Loader.dll` dosyalarını aynı klasörde bırak. Oturum sonraki oyunlar için Windows kullanıcı hesabına bağlı olarak saklanır. Süresi dolarsa **Giriş yap / yenile** düğmesini kullan. Seçili oyunun eşleştirmesini kaldırmak için **HLTB bağlantısını kes** düğmesine bas. Yerel süre kalır. Gönderim başarısız olursa süre bilgisayarında kalır.
+Giriş penceresi Microsoft Edge WebView2 Runtime’ı kullanır. Windows ZIP paketini açıp `OyunSaat.exe` ile `WebView2Loader.dll` dosyalarını aynı klasörde bırak. Oturum sonraki oyunlar için Windows kullanıcı hesabına bağlı olarak saklanır. Süresi dolarsa **Giriş yap / yenile** düğmesini kullan. Seçili oyunun eşleştirmesini kaldırmak için **Bağlantıyı kes** düğmesine bas. Yerel süre kalır. Gönderim başarısız olursa süre bilgisayarında kalır.
 
 ## Kaynaktan derleme
 
-Windows’ta Rust ve Visual Studio Build Tools’un C++ masaüstü araçlarıyla `build-windows.cmd` dosyasını çalıştır. Komut, Microsoft yükleyicisini NuGet’ten indirip `dist\OyunSaat-0.2.2-windows-x64.zip` paketini oluşturur. Elinde derlenmiş bir x64 EXE varsa yalnız paketleme için `package-windows.ps1 -ExePath <dosya>` komutunu çalıştır.
+Windows’ta Rust ve Visual Studio Build Tools’un C++ masaüstü araçlarıyla `build-windows.cmd` dosyasını çalıştır. Komut, Microsoft yükleyicisini NuGet’ten indirip `dist\OyunSaat-<sürüm>-windows-x64.zip` paketini oluşturur. Elinde derlenmiş bir x64 EXE varsa yalnız paketleme için `package-windows.ps1 -ExePath <dosya>` komutunu çalıştır.

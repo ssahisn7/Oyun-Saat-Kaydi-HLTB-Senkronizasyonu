@@ -1,8 +1,9 @@
 mod browser;
 mod dialog;
+mod gfx;
 mod network;
 
-use crate::{hltb, model::{Game, Link, Store}};
+use crate::{hltb, model::{self, Game, Link, Store}};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -11,22 +12,30 @@ use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::{mpsc::{self, Receiver}, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::Gdi::{GetStockObject, InvalidateRect, DEFAULT_GUI_FONT},
+    Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT},
     System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Registry::*,
         WindowsProgramming::QueryUnbiasedInterruptTime, Threading::*},
     Storage::FileSystem::*,
-    UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::IsWindowEnabled, Shell::*, WindowsAndMessaging::*},
+    UI::{
+        Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODT_BUTTON, ODT_LISTBOX},
+        Controls::Dialogs::*,
+        Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled},
+        Shell::*,
+        WindowsAndMessaging::*,
+    },
 };
 
 const TITLE: &str = concat!("Oyun Saat ", env!("CARGO_PKG_VERSION"));
 const CLASS: &str = "OyunSaat.Main";
 const TRAY: u32 = WM_APP + 1;
+const WM_APP_COVER_READY: u32 = WM_APP + 2;
 const INSTANCE_VERSION: u32 = WM_APP + 40;
-const INSTANCE_GENERATION: usize = 4;
+const INSTANCE_GENERATION: usize = 5;
 const OPEN: usize = 100;
-const ADD: usize = 101;
+pub(super) const ADD: usize = 101;
 const LINK: usize = 102;
 const SYNC: usize = 103;
 const STARTUP: usize = 104;
@@ -35,6 +44,9 @@ const SITE: usize = 106;
 const UNLINK: usize = 107;
 const RENAME: usize = 108;
 const LINK_HAR: usize = 109;
+const SET_ICON: usize = 110;
+const RESET_ICON: usize = 111;
+const LIST_ID: usize = 200;
 const BROWSER_PROFILE: &str = "hltb-browser";
 const POLL_MS: u32 = 3_000;
 const CHECKPOINT_MS: u64 = 30_000;
@@ -49,8 +61,9 @@ thread_local! {
 struct App {
     store: Store,
     dir: PathBuf,
+    window: HWND,
     list: HWND,
-    status: HWND,
+    reset_btn: HWND,
     started: u64,
     saved: u64,
     retry_at: u64,
@@ -58,6 +71,15 @@ struct App {
     activity: String,
     sync: Option<Receiver<Vec<SyncResult>>>,
     linking: Option<Receiver<Result<PendingLink, String>>>,
+    ui: Option<gfx::UiResources>,
+    cover_rx: Option<Receiver<CoverFetchResult>>,
+    cover_attempted: HashSet<u64>,
+}
+
+struct CoverFetchResult {
+    game_id: u64,
+    cover_url: Option<String>,
+    saved: bool,
 }
 
 struct PendingLink {
@@ -110,6 +132,13 @@ fn app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
     APP.with(|slot| slot.borrow_mut().as_mut().map(f))
 }
 
+/// For paint callbacks that Windows may send synchronously while `app` is already
+/// borrowed (e.g. LB_SETCURSEL redraws a row at once). Returns `Err(())` when busy
+/// instead of panicking; the caller invalidates so the frame is painted again later.
+fn try_app<T>(f: impl FnOnce(&mut App) -> T) -> Result<Option<T>, ()> {
+    APP.with(|slot| slot.try_borrow_mut().map(|mut app| app.as_mut().map(f)).map_err(|_| ()))
+}
+
 fn info(window: HWND, text: &str) {
     unsafe { MessageBoxW(window, wide(text).as_ptr(), wide(TITLE).as_ptr(), MB_OK); }
 }
@@ -151,9 +180,10 @@ impl App {
         };
         let now = awake_ms();
         Ok(Self {
-            store, dir, list: null_mut(), status: null_mut(),
+            store, dir, window: null_mut(), list: null_mut(), reset_btn: null_mut(),
             started: now, saved: now, retry_at: 0, dirty: false,
             activity: "Takip açık".into(), sync: None, linking: None,
+            ui: None, cover_rx: None, cover_attempted: HashSet::new(),
         })
     }
 
@@ -177,34 +207,183 @@ impl App {
     }
 
     fn selected(&self) -> Option<usize> {
+        if self.list.is_null() {
+            return None;
+        }
         let index = unsafe { SendMessageW(self.list, LB_GETCURSEL, 0, 0) };
         usize::try_from(index).ok().filter(|index| *index < self.store.games.len())
     }
 
-    fn refresh(&self) {
-        let selected = self.selected();
-        unsafe {
-            SendMessageW(self.list, WM_SETREDRAW, 0, 0);
-            SendMessageW(self.list, LB_RESETCONTENT, 0, 0);
-            for game in &self.store.games {
-                let seconds = game.played_ms / 1000;
-                let active = if game.running { "   • Oynanıyor" } else { "" };
-                let sync = match &game.hltb {
-                    Some(link) if link.target(game.played_ms) > link.confirmed_seconds => "   • HLTB bekliyor",
-                    Some(_) => "   • HLTB bağlı",
-                    None => "",
-                };
-                let text = format!("{}   {:02}:{:02}:{:02}{active}{sync}", game.name(),
-                    seconds / 3600, seconds / 60 % 60, seconds % 60);
-                SendMessageW(self.list, LB_ADDSTRING, 0, wide(&text).as_ptr() as isize);
-            }
-            if let Some(selected) = selected {
-                SendMessageW(self.list, LB_SETCURSEL, selected, 0);
-            }
-            SendMessageW(self.list, WM_SETREDRAW, 1, 0);
-            InvalidateRect(self.list, null(), 1);
-            SetWindowTextW(self.status, wide(&self.activity).as_ptr());
+    fn ensure_ui(&mut self) {
+        if self.ui.is_none() {
+            self.ui = gfx::UiResources::new();
         }
+        self.start_next_cover_fetch();
+    }
+
+    fn release_ui(&mut self) {
+        self.ui = None;
+    }
+
+    fn sync_list_count(&self) {
+        if self.list.is_null() {
+            return;
+        }
+        let target = self.store.games.len();
+        unsafe {
+            let current = SendMessageW(self.list, LB_GETCOUNT, 0, 0).max(0) as usize;
+            if current != target {
+                SendMessageW(self.list, WM_SETREDRAW, 0, 0);
+                if current < target {
+                    let blank = wide("");
+                    for _ in current..target {
+                        SendMessageW(self.list, LB_ADDSTRING, 0, blank.as_ptr() as isize);
+                    }
+                } else {
+                    for index in (target..current).rev() {
+                        SendMessageW(self.list, LB_DELETESTRING, index, 0);
+                    }
+                }
+                if target > 0 && SendMessageW(self.list, LB_GETCURSEL, 0, 0) < 0 {
+                    SendMessageW(self.list, LB_SETCURSEL, 0, 0);
+                }
+                SendMessageW(self.list, WM_SETREDRAW, 1, 0);
+            }
+            ShowWindow(self.list, if target > 0 { SW_SHOW } else { SW_HIDE });
+        }
+    }
+
+    fn hero_game(&self) -> (&'static str, Option<&Game>) {
+        if let Some(selected) = self.selected().and_then(|i| self.store.games.get(i)) {
+            if selected.running {
+                return ("Oynanıyor", Some(selected));
+            }
+        }
+        if let Some(running) = self.store.games.iter().find(|g| g.running) {
+            return ("Oynanıyor", Some(running));
+        }
+        if let Some(selected) = self.selected().and_then(|i| self.store.games.get(i)) {
+            return ("Seçili oyun", Some(selected));
+        }
+        if let Some(played) = self
+            .store
+            .games
+            .iter()
+            .filter(|g| g.played_ms > 0)
+            .max_by_key(|g| g.played_ms)
+        {
+            return ("Son oynanan", Some(played));
+        }
+        if let Some(first) = self.store.games.first() {
+            return ("Seçili oyun", Some(first));
+        }
+        ("Oyun yok", None)
+    }
+
+    fn refresh(&mut self) {
+        if self.window.is_null() || unsafe { IsWindowVisible(self.window) } == 0 {
+            return;
+        }
+        self.ensure_ui();
+        self.sync_list_count();
+        let has_custom = self
+            .selected()
+            .and_then(|i| self.store.games.get(i))
+            .is_some_and(|g| g.custom_icon.is_some());
+        if !self.reset_btn.is_null() {
+            unsafe {
+                EnableWindow(self.reset_btn, i32::from(has_custom));
+                InvalidateRect(self.reset_btn, null(), 0);
+            }
+        }
+        unsafe {
+            InvalidateRect(self.window, null(), 0);
+            if !self.list.is_null() && !self.store.games.is_empty() {
+                InvalidateRect(self.list, null(), 0);
+            }
+        }
+    }
+
+    fn start_next_cover_fetch(&mut self) {
+        if self.cover_rx.is_some()
+            || self.window.is_null()
+            || unsafe { IsWindowVisible(self.window) } == 0
+        {
+            return;
+        }
+        let Some((game_id, record_id, known_url)) = self.store.games.iter().find_map(|game| {
+            let link = game.hltb.as_ref()?;
+            if link.game_id == 0 || self.cover_attempted.contains(&link.game_id) {
+                return None;
+            }
+            let cached = self.dir.join("covers").join(format!("{}.png", link.game_id));
+            if cached.is_file() {
+                return None;
+            }
+            Some((link.game_id, link.record_id, link.cover_image.clone()))
+        }) else {
+            return;
+        };
+
+        self.cover_attempted.insert(game_id);
+        let dir = self.dir.clone();
+        let hwnd_val = self.window as usize;
+        let (sender, receiver) = mpsc::channel();
+        let worker = std::thread::Builder::new().name("hltb-cover".into()).spawn(move || {
+            let result = match network::fetch_cover(&dir, game_id, record_id, known_url.as_deref()) {
+                Ok((bytes, url)) => {
+                    let dest = dir.join("covers").join(format!("{game_id}.png"));
+                    let saved = gfx::save_cover_thumbnail(&bytes, &dest).is_ok();
+                    CoverFetchResult {
+                        game_id,
+                        cover_url: Some(url),
+                        saved,
+                    }
+                }
+                Err(_) => CoverFetchResult {
+                    game_id,
+                    cover_url: None,
+                    saved: false,
+                },
+            };
+            let _ = sender.send(result);
+            unsafe { PostMessageW(hwnd_val as HWND, WM_APP_COVER_READY, 0, 0); }
+        });
+        if worker.is_ok() {
+            self.cover_rx = Some(receiver);
+        }
+    }
+
+    fn finish_cover_fetch(&mut self) {
+        let Some(receiver) = &self.cover_rx else { return; };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.cover_rx = None;
+                return;
+            }
+        };
+        self.cover_rx = None;
+        if let Some(url) = result.cover_url {
+            for game in &mut self.store.games {
+                if let Some(link) = game.hltb.as_mut() {
+                    if link.game_id == result.game_id && link.cover_image.as_deref() != Some(&url) {
+                        link.cover_image = Some(url.clone());
+                        self.dirty = true;
+                    }
+                }
+            }
+            if self.dirty {
+                self.save_and_report();
+            }
+        }
+        if result.saved {
+            if let Some(ui) = &mut self.ui {
+                ui.clear_covers();
+            }
+        }
+        self.start_next_cover_fetch();
     }
 
     fn sample(&mut self, now: u64) -> bool {
@@ -387,11 +566,102 @@ fn add_game(window: HWND) {
         }) {
             app.activity = "Bu oyun zaten listede.".into();
         } else {
-            app.store.games.push(Game { exe: path.into(), display_name: None, played_ms: 0, hltb: None, running: false });
+            app.store.games.push(Game {
+                exe: path.into(),
+                display_name: None,
+                played_ms: 0,
+                hltb: None,
+                custom_icon: None,
+                running: false,
+            });
             app.dirty = true;
             app.activity = "Oyun eklendi. Mevcut kısayolundan açabilirsin.".into();
             app.save_and_report();
+            app.sync_list_count();
+            let last = app.store.games.len().saturating_sub(1);
+            unsafe { SendMessageW(app.list, LB_SETCURSEL, last, 0); }
         }
+        app.refresh();
+    });
+}
+
+fn cleanup_unused_icon(dir: &Path, games: &[Game], old_name: Option<String>) {
+    let Some(name) = old_name else { return; };
+    if !model::is_safe_icon_filename(&name) {
+        return;
+    }
+    if games.iter().any(|g| g.custom_icon.as_deref() == Some(name.as_str())) {
+        return;
+    }
+    let _ = fs::remove_file(dir.join("icons").join(name));
+}
+
+fn pick_custom_icon(window: HWND) {
+    let Some((index, dir)) = app(|app| app.selected().map(|i| (i, app.dir.clone()))).flatten() else {
+        return info(window, "Simge seçmek için listeden bir oyun seç.");
+    };
+    let Some(path) = choose_file(window, "PNG görseli\0*.png\0") else { return; };
+    let metadata = match fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) => return info(window, &format!("Dosya okunamadı. {error}")),
+    };
+    if metadata.len() > model::MAX_CUSTOM_ICON_BYTES as u64 {
+        return info(window, "PNG dosyası 5 MB sınırını aşıyor.");
+    }
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => return info(window, &format!("Dosya okunamadı. {error}")),
+    };
+    if let Err(msg) = model::validate_png(&bytes) {
+        return info(window, msg);
+    }
+    if !gfx::validate_png_with_gdiplus(&bytes) {
+        return info(window, "PNG görseli çözülemedi.");
+    }
+    let icons_dir = dir.join("icons");
+    if let Err(error) = fs::create_dir_all(&icons_dir) {
+        return info(window, &format!("Simge klasörü oluşturulamadı. {error}"));
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let filename = model::unique_icon_filename(index, stamp, &bytes);
+    if let Err(error) = replace(&icons_dir.join(&filename), &bytes) {
+        return info(window, &format!("Simge kaydedilemedi. {error}"));
+    }
+    app(|app| {
+        if index < app.store.games.len() {
+            let old = app.store.games[index].custom_icon.replace(filename);
+            cleanup_unused_icon(&app.dir, &app.store.games, old);
+            app.dirty = true;
+            app.activity = "Özel oyun simgesi kaydedildi.".into();
+            if let Some(ui) = &mut app.ui {
+                ui.clear_covers();
+            }
+            app.save_and_report();
+        }
+        app.refresh();
+    });
+}
+
+fn reset_custom_icon(window: HWND) {
+    let Some(index) = app(|app| app.selected()).flatten() else {
+        return info(window, "Varsayılan kapağa dönmek için listeden bir oyun seç.");
+    };
+    let has_custom = app(|app| app.store.games.get(index).is_some_and(|g| g.custom_icon.is_some())).unwrap_or(false);
+    if !has_custom {
+        return info(window, "Seçili oyunda özel simge yok.");
+    }
+    app(|app| {
+        let old = app.store.games[index].custom_icon.take();
+        cleanup_unused_icon(&app.dir, &app.store.games, old);
+        app.dirty = true;
+        app.activity = "Varsayılan kapak geri yüklendi.".into();
+        if let Some(ui) = &mut app.ui {
+            ui.clear_covers();
+        }
+        app.save_and_report();
         app.refresh();
     });
 }
@@ -509,6 +779,7 @@ fn confirm_link(window: HWND, pending: PendingLink) {
         network::save_cookie(&app.dir, &cookie)?;
         let game = &mut app.store.games[index];
         link.local_at_link_ms = game.played_ms;
+        let game_id = link.game_id;
         let current = &mut game.hltb;
         let same_link = current.as_ref().is_some_and(|previous| {
             previous.record_id == link.record_id && previous.user_id == link.user_id
@@ -517,6 +788,10 @@ fn confirm_link(window: HWND, pending: PendingLink) {
         if !same_link {
             *current = Some(link);
             app.dirty = true;
+        }
+        app.cover_attempted.remove(&game_id);
+        if let Some(ui) = &mut app.ui {
+            ui.clear_covers();
         }
         app.retry_at = 0;
         app.activity = "HowLongToBeat bağlantısı kaydedildi.".into();
@@ -543,6 +818,9 @@ fn unlink_game(window: HWND) {
             app.store.games[index].hltb = None;
             app.dirty = true;
             app.activity = "HowLongToBeat bağlantısı kaldırıldı.".into();
+            if let Some(ui) = &mut app.ui {
+                ui.clear_covers();
+            }
             app.save_and_report();
             app.refresh();
         }
@@ -617,6 +895,7 @@ fn show(window: HWND) {
         ShowWindow(window, SW_RESTORE);
         SetForegroundWindow(window);
     }
+    app(|app| app.refresh());
 }
 
 fn menu(window: HWND) {
@@ -641,6 +920,57 @@ fn menu(window: HWND) {
     }
 }
 
+fn row_context_menu(window: HWND, lparam: LPARAM) {
+    let Some((list, count)) = app(|app| (app.list, app.store.games.len())) else { return; };
+    if list.is_null() || count == 0 {
+        return;
+    }
+    let mut pt = POINT {
+        x: (lparam & 0xffff) as i16 as i32,
+        y: ((lparam >> 16) & 0xffff) as i16 as i32,
+    };
+    unsafe {
+        if pt.x == -1 && pt.y == -1 {
+            let mut rc: RECT = zeroed();
+            GetWindowRect(list, &mut rc);
+            pt = POINT { x: rc.left + 40, y: rc.top + 30 };
+        } else {
+            let mut client_pt = pt;
+            ScreenToClient(list, &mut client_pt);
+            let packed = ((client_pt.y as u16 as u32) << 16) | (client_pt.x as u16 as u32);
+            let hit = SendMessageW(list, LB_ITEMFROMPOINT, 0, packed as isize) as u32;
+            let outside = (hit >> 16) != 0;
+            let row = (hit & 0xffff) as usize;
+            if outside || row >= count {
+                return;
+            }
+            SendMessageW(list, LB_SETCURSEL, row, 0);
+            app(|app| app.refresh());
+        }
+    }
+    let Some((has_custom, has_hltb)) = app(|app| {
+        app.selected().and_then(|i| app.store.games.get(i)).map(|g| (g.custom_icon.is_some(), g.hltb.is_some()))
+    }).flatten() else {
+        return;
+    };
+    unsafe {
+        let popup = CreatePopupMenu();
+        if popup.is_null() { return; }
+        AppendMenuW(popup, MF_STRING, RENAME, wide("Adı değiştir…").as_ptr());
+        AppendMenuW(popup, MF_STRING, SET_ICON, wide("Simge seç…").as_ptr());
+        AppendMenuW(popup, MF_STRING | if has_custom { 0 } else { MF_GRAYED }, RESET_ICON, wide("Varsayılan kapak").as_ptr());
+        AppendMenuW(popup, MF_SEPARATOR, 0, null());
+        AppendMenuW(popup, MF_STRING, LINK, wide("HLTB bağla…").as_ptr());
+        AppendMenuW(popup, MF_STRING | if has_hltb { 0 } else { MF_GRAYED }, UNLINK, wide("HLTB bağlantısını kes").as_ptr());
+        AppendMenuW(popup, MF_STRING, SITE, wide("Siteyi aç").as_ptr());
+        let id = TrackPopupMenu(popup, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, window, null());
+        DestroyMenu(popup);
+        if id != 0 {
+            command(window, id as usize);
+        }
+    }
+}
+
 fn command(window: HWND, id: usize) {
     match id {
         OPEN => show(window),
@@ -648,6 +978,8 @@ fn command(window: HWND, id: usize) {
         LINK => link_game(window),
         LINK_HAR => link_game_from_har(window),
         RENAME => rename_game(window),
+        SET_ICON => pick_custom_icon(window),
+        RESET_ICON => reset_custom_icon(window),
         UNLINK => unlink_game(window),
         SYNC => { app(|app| { app.start_sync(awake_ms(), true); app.refresh(); }); }
         STARTUP => toggle_startup(window),
@@ -671,26 +1003,36 @@ fn command(window: HWND, id: usize) {
 fn make_ui(window: HWND) {
     let create = |class: &str, text: &str, flags: u32, id: usize, x: i32, y: i32, width: i32, height: i32| {
         unsafe {
-            let control = CreateWindowExW(0, wide(class).as_ptr(), wide(text).as_ptr(),
+            CreateWindowExW(0, wide(class).as_ptr(), wide(text).as_ptr(),
                 WS_CHILD | WS_VISIBLE | flags, x, y, width, height, window, id as HMENU,
-                GetModuleHandleW(null()), null());
-            SendMessageW(control, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as usize, 0);
-            control
+                GetModuleHandleW(null()), null())
         }
     };
-    let list = create("LISTBOX", "", WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOINTEGRALHEIGHT as u32,
-        0, 12, 44, 568, 232);
-    create("BUTTON", "Oyun ekle…", WS_TABSTOP, ADD, 12, 10, 88, 26);
-    create("BUTTON", "Adı değiştir…", WS_TABSTOP, RENAME, 106, 10, 92, 26);
-    create("BUTTON", "HLTB bağla…", WS_TABSTOP, LINK, 204, 10, 94, 26);
-    create("BUTTON", "Gönder", WS_TABSTOP, SYNC, 304, 10, 62, 26);
-    create("BUTTON", "Siteyi aç", WS_TABSTOP, SITE, 372, 10, 66, 26);
-    create("BUTTON", "HLTB bağlantısını kes", WS_TABSTOP, UNLINK, 444, 10, 136, 26);
-    let status = create("STATIC", "", 0, 0, 12, 287, 568, 35);
+    let list = create(
+        "LISTBOX",
+        "",
+        WS_VSCROLL | WS_TABSTOP | LBS_OWNERDRAWFIXED as u32 | LBS_NOINTEGRALHEIGHT as u32 | LBS_NOTIFY as u32,
+        LIST_ID,
+        gfx::LIST_X,
+        gfx::LIST_Y,
+        gfx::LIST_W,
+        gfx::LIST_H,
+    );
+    let btn_style = WS_TABSTOP | BS_OWNERDRAW as u32;
+    create("BUTTON", "+ Oyun ekle", btn_style, ADD, 14, 478, 116, 34);
+    create("BUTTON", "Adı değiştir", btn_style, RENAME, 136, 478, 104, 34);
+    create("BUTTON", "Simge seç…", btn_style, SET_ICON, 246, 478, 96, 34);
+    create("BUTTON", "HLTB bağla", btn_style, LINK, 348, 478, 100, 34);
+    create("BUTTON", "Gönder", btn_style, SYNC, 454, 478, 80, 34);
+    create("BUTTON", "Bağlantıyı kes", btn_style, UNLINK, 540, 478, 122, 34);
+    create("BUTTON", "Siteyi aç", btn_style, SITE, 668, 478, 78, 34);
+    let reset_btn = create("BUTTON", "Varsayılan kapak", btn_style, RESET_ICON, 606, 522, 140, 26);
+
     app(|app| {
+        app.window = window;
         app.list = list;
-        app.status = status;
-        app.refresh();
+        app.reset_btn = reset_btn;
+        app.sync_list_count();
     });
 }
 
@@ -702,7 +1044,119 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             unsafe { SetTimer(window, 1, POLL_MS, None); }
             0
         }
-        WM_COMMAND => { command(window, w & 0xffff); 0 }
+        WM_MEASUREITEM if l != 0 => {
+            let mis = unsafe { &mut *(l as *mut MEASUREITEMSTRUCT) };
+            if mis.CtlID == LIST_ID as u32 {
+                mis.itemHeight = gfx::ROW_H as u32;
+                return 1;
+            }
+            0
+        }
+        WM_DRAWITEM if l != 0 => {
+            let dis = unsafe { &*(l as *const DRAWITEMSTRUCT) };
+            if dis.CtlType == ODT_LISTBOX && dis.CtlID == LIST_ID as u32 {
+                if dis.itemID != u32::MAX {
+                    let drawn = try_app(|app| {
+                        let idx = dis.itemID as usize;
+                        if idx < app.store.games.len() {
+                            let selected = app.selected() == Some(idx);
+                            app.ensure_ui();
+                            if let (Some(ui), Some(game)) = (&mut app.ui, app.store.games.get(idx)) {
+                                ui.draw_list_item(dis, &app.dir, game, selected);
+                            }
+                        }
+                    });
+                    if drawn.is_err() {
+                        unsafe { InvalidateRect(dis.hwndItem, &dis.rcItem, 0); }
+                    }
+                }
+                return 1;
+            }
+            if dis.CtlType == ODT_BUTTON {
+                let drawn = try_app(|app| {
+                    app.ensure_ui();
+                    if let Some(ui) = &mut app.ui {
+                        ui.draw_button(dis);
+                    }
+                });
+                if drawn.is_err() {
+                    unsafe { InvalidateRect(dis.hwndItem, null(), 0); }
+                }
+                return 1;
+            }
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = unsafe { zeroed() };
+            let hdc = unsafe { BeginPaint(window, &mut ps) };
+            if !hdc.is_null() && unsafe { IsWindowVisible(window) } != 0 {
+                let mut rc: RECT = unsafe { zeroed() };
+                unsafe { GetClientRect(window, &mut rc); }
+                let cw = (rc.right - rc.left).max(1);
+                let ch = (rc.bottom - rc.top).max(1);
+                let painted = try_app(|app| {
+                    app.ensure_ui();
+                    let any_running = app.store.games.iter().any(|g| g.running);
+                    let has_games = !app.store.games.is_empty();
+                    let (eyebrow, hero) = app.hero_game();
+                    let hero_name = hero.map(|g| g.name().to_owned()).unwrap_or_else(|| "Henüz oyun seçilmedi".into());
+                    let hero_time = model::format_ms(hero.map_or(0, |g| g.played_ms));
+                    let activity = app.activity.clone();
+                    if let Some(ui) = &mut app.ui {
+                        ui.paint_window(hdc, cw, ch, eyebrow, &hero_name, &hero_time, any_running, has_games, &activity);
+                    }
+                });
+                if painted.is_err() {
+                    unsafe { InvalidateRect(window, null(), 0); }
+                }
+            }
+            unsafe { EndPaint(window, &ps); }
+            0
+        }
+        WM_CTLCOLORLISTBOX => {
+            try_app(|app| app.ui.as_ref().map(|ui| ui.br_cream as LRESULT))
+                .ok().flatten().flatten()
+                .unwrap_or_else(|| unsafe { DefWindowProcW(window, msg, w, l) })
+        }
+        WM_SHOWWINDOW => {
+            if w != 0 {
+                app(|app| app.refresh());
+            } else if l == 0 {
+                app(|app| app.release_ui());
+            }
+            unsafe { DefWindowProcW(window, msg, w, l) }
+        }
+        WM_CONTEXTMENU => {
+            let target = w as HWND;
+            let is_list = app(|app| !app.list.is_null() && target == app.list).unwrap_or(false);
+            if is_list {
+                row_context_menu(window, l);
+                return 0;
+            }
+            unsafe { DefWindowProcW(window, msg, w, l) }
+        }
+        WM_COMMAND => {
+            let id = w & 0xffff;
+            let notify = (w >> 16) as u32;
+            if id == LIST_ID {
+                if notify == LBN_SELCHANGE {
+                    app(|app| app.refresh());
+                }
+            } else if notify == 0 {
+                command(window, id);
+            }
+            0
+        }
+        WM_APP_COVER_READY => {
+            app(|app| {
+                app.finish_cover_fetch();
+                if unsafe { IsWindowVisible(window) } != 0 {
+                    app.refresh();
+                }
+            });
+            0
+        }
         TRAY => {
             match l as u32 {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => show(window),
@@ -718,6 +1172,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                 let now = awake_ms();
                 let closed = app.sample(now);
                 app.finish_sync();
+                app.finish_cover_fetch();
                 if closed || now.saturating_sub(app.saved) >= CHECKPOINT_MS {
                     app.save_and_report();
                 }
@@ -750,6 +1205,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
         WM_CLOSE => {
             if tray(window, NIM_MODIFY) {
                 unsafe { ShowWindow(window, SW_HIDE); }
+                app(|app| app.release_ui());
                 notify_background(window);
             } else {
                 command(window, QUIT);
@@ -761,6 +1217,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             0
         }
         WM_DESTROY => {
+            app(|app| app.release_ui());
             tray(window, NIM_DELETE);
             unsafe { PostQuitMessage(0); }
             0
@@ -857,13 +1314,16 @@ pub fn run() {
         lpszClassName: class.as_ptr(),
         hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
         hIcon: unsafe { LoadIconW(null_mut(), IDI_APPLICATION) },
-        hbrBackground: (windows_sys::Win32::Graphics::Gdi::COLOR_WINDOW as usize + 1) as _,
+        hbrBackground: null_mut(),
         ..unsafe { zeroed() }
     };
     if unsafe { RegisterClassW(&definition) } == 0 { return info(null_mut(), "Pencere kaydedilemedi."); }
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    let mut rect = RECT { left: 0, top: 0, right: gfx::CLIENT_W, bottom: gfx::CLIENT_H };
+    unsafe { AdjustWindowRectEx(&mut rect, style, 0, 0); }
     let window = unsafe { CreateWindowExW(0, class.as_ptr(), wide(TITLE).as_ptr(),
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT,
-        608, 364, null_mut(), null_mut(), instance, null()) };
+        style, CW_USEDEFAULT, CW_USEDEFAULT,
+        rect.right - rect.left, rect.bottom - rect.top, null_mut(), null_mut(), instance, null()) };
     if window.is_null() { return info(null_mut(), "Pencere oluşturulamadı."); }
     let in_tray = tray(window, NIM_ADD);
     if !std::env::args_os().any(|arg| arg == "--tray") || !in_tray {

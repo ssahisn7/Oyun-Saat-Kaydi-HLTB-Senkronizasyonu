@@ -74,6 +74,7 @@ pub fn new_link(html: &str, expected_id: u64, played_ms: u64) -> Result<(Link, S
     let user_id = read_id(&payload["userId"]).ok_or("Profil kimliği bulunamadı.")?;
     let base_seconds = progress(&payload).ok_or("Oynama süresi alanı okunamadı.")?;
     let title = payload["title"].as_str().unwrap_or("Oyun kaydı").to_owned();
+    let cover_image = extract_cover_url(html);
     Ok((Link {
         record_id: expected_id,
         user_id,
@@ -82,6 +83,7 @@ pub fn new_link(html: &str, expected_id: u64, played_ms: u64) -> Result<(Link, S
         local_at_link_ms: played_ms,
         confirmed_seconds: base_seconds,
         pending_seconds: None,
+        cover_image,
     }, title))
 }
 
@@ -184,6 +186,113 @@ pub fn request_body(mut payload: Value, seconds: u64) -> Value {
     payload
 }
 
+/// Validate that `url` points strictly to `https://howlongtobeat.com/games/<file>` with an image extension GDI+ decodes.
+pub fn validate_cover_url(url: &str) -> Option<String> {
+    let prefix = "https://howlongtobeat.com/games/";
+    let file = url.strip_prefix(prefix)?;
+    if file.is_empty() || file.len() > 200 {
+        return None;
+    }
+    if file.contains("..")
+        || file.bytes().any(|b| {
+            matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@' | b':')
+                || b.is_ascii_whitespace()
+                || b.is_ascii_control()
+        })
+    {
+        return None;
+    }
+    let lower = file.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return None;
+    }
+    if !file
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'%' | b'(' | b')' | b'\'' | b'!'))
+    {
+        return None;
+    }
+    if ![".jpg", ".jpeg", ".png", ".gif", ".bmp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
+        return None;
+    }
+    Some(url.to_owned())
+}
+
+/// Return the `/games/<file>` path component if `url` passes strict validation.
+pub fn cover_path(url: &str) -> Option<&str> {
+    validate_cover_url(url)?;
+    url.strip_prefix(SITE)
+}
+
+/// Normalize a JSON image field (bare filename, `/games/<file>`, or full URL) into a validated cover URL.
+pub fn cover_url_from_field(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        validate_cover_url(trimmed)
+    } else if trimmed.starts_with("/games/") {
+        validate_cover_url(&format!("{SITE}{trimmed}"))
+    } else {
+        validate_cover_url(&format!("{SITE}/games/{trimmed}"))
+    }
+}
+
+/// Extract a validated HLTB cover image URL from an HLTB HTML page (`__NEXT_DATA__` or `og:image`).
+pub fn extract_cover_url(html: &str) -> Option<String> {
+    if let Some(source) = html
+        .split_once("id=\"__NEXT_DATA__\"")
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .and_then(|(_, rest)| rest.split_once("</script>"))
+        .map(|(source, _)| source)
+    {
+        if let Ok(page) = serde_json::from_str::<Value>(source) {
+            for pointer in [
+                "/props/pageProps/editData/game_image",
+                "/props/pageProps/editData/gameImage",
+                "/props/pageProps/editData/image",
+                "/props/pageProps/gameData/game_image",
+                "/props/pageProps/gameData/gameImage",
+                "/props/pageProps/game/data/game/0/game_image",
+            ] {
+                if let Some(candidate) = page.pointer(pointer).and_then(Value::as_str) {
+                    if let Some(url) = cover_url_from_field(candidate) {
+                        return Some(url);
+                    }
+                }
+            }
+        }
+    }
+    extract_og_image(html)
+}
+
+fn extract_og_image(html: &str) -> Option<String> {
+    let mut rest = html;
+    while let Some((_, after_lt)) = rest.split_once("<meta") {
+        let Some((attrs, tail)) = after_lt.split_once('>') else {
+            break;
+        };
+        rest = tail;
+        if attrs.contains("property=\"og:image\"") || attrs.contains("property='og:image'") {
+            for marker in ["content=\"", "content='"] {
+                if let Some((_, after_content)) = attrs.split_once(marker) {
+                    let quote = marker.as_bytes()[marker.len() - 1] as char;
+                    if let Some((value, _)) = after_content.split_once(quote) {
+                        if let Some(url) = validate_cover_url(value.trim()) {
+                            return Some(url);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,5 +378,72 @@ mod tests {
         let mut entry = fixture();
         entry["log"]["entries"][0]["request"]["url"] = json!("https://example.com/submit/edit/17");
         assert!(read_exchange(&entry, 0).is_err());
+    }
+
+    #[test]
+    fn validates_only_exact_howlongtobeat_cover_urls() {
+        assert_eq!(
+            validate_cover_url("https://howlongtobeat.com/games/1097_Portal_2.jpg"),
+            Some("https://howlongtobeat.com/games/1097_Portal_2.jpg".into())
+        );
+        assert_eq!(
+            cover_path("https://howlongtobeat.com/games/Portal%202.png"),
+            Some("/games/Portal%202.png")
+        );
+        assert!(validate_cover_url("https://howlongtobeat.com/games/Portal 2.png").is_none());
+        assert_eq!(
+            cover_path("https://howlongtobeat.com/games/Portal_2.png"),
+            Some("/games/Portal_2.png")
+        );
+        assert!(validate_cover_url("http://howlongtobeat.com/games/1097.jpg").is_none());
+        assert!(validate_cover_url("https://howlongtobeat.com.evil.com/games/1097.jpg").is_none());
+        assert!(validate_cover_url("https://example.com/games/1097.jpg").is_none());
+        assert!(validate_cover_url("https://howlongtobeat.com:443/games/1097.jpg").is_none());
+        assert!(validate_cover_url("https://howlongtobeat.com/games/user@evil.jpg").is_none());
+        assert!(validate_cover_url("https://howlongtobeat.com/games/../secret.png").is_none());
+        assert!(validate_cover_url("https://howlongtobeat.com/games/%2e%2e/secret.png").is_none());
+        assert!(validate_cover_url("https://howlongtobeat.com/games/sub/1097.jpg").is_none());
+        assert!(validate_cover_url("https://howlongtobeat.com/games/1097.jpg?x=1").is_none());
+        assert!(validate_cover_url("https://howlongtobeat.com/games/1097.webp").is_none());
+        assert!(validate_cover_url("https://howlongtobeat.com/games/1097.svg").is_none());
+    }
+
+    #[test]
+    fn extracts_cover_url_from_next_data_and_og_image() {
+        assert_eq!(
+            cover_url_from_field("1097_Portal_2.jpg").as_deref(),
+            Some("https://howlongtobeat.com/games/1097_Portal_2.jpg")
+        );
+        assert_eq!(
+            cover_url_from_field("/games/1097_Portal_2.png").as_deref(),
+            Some("https://howlongtobeat.com/games/1097_Portal_2.png")
+        );
+        assert!(cover_url_from_field("https://evil.example/games/1097.jpg").is_none());
+
+        let edit_html = html(json!({
+            "submissionId": 17, "gameId": 22, "userId": 3, "adminId": null,
+            "game_image": "22_Game.jpg",
+            "general": {"progress": {"hours": 1, "minutes": 0, "seconds": 0}}
+        }));
+        let (link, _) = new_link(&edit_html, 17, 0).unwrap();
+        assert_eq!(
+            link.cover_image.as_deref(),
+            Some("https://howlongtobeat.com/games/22_Game.jpg")
+        );
+
+        let game_page = r#"<script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"game":{"data":{"game":[{"game_image":"99_Test.png"}]}}}}}</script>"#;
+        assert_eq!(
+            extract_cover_url(game_page).as_deref(),
+            Some("https://howlongtobeat.com/games/99_Test.png")
+        );
+
+        let og_good = r#"<head><meta property="og:image" content="https://howlongtobeat.com/games/42_Og.jpeg"></head>"#;
+        assert_eq!(
+            extract_cover_url(og_good).as_deref(),
+            Some("https://howlongtobeat.com/games/42_Og.jpeg")
+        );
+
+        let og_bad = r#"<head><meta property="og:image" content="https://cdn.other.com/games/42_Og.jpeg"></head>"#;
+        assert!(extract_cover_url(og_bad).is_none());
     }
 }

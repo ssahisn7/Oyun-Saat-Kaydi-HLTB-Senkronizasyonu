@@ -10,6 +10,7 @@ use windows_sys::Win32::{
 
 const HOST: &str = "howlongtobeat.com";
 const MAX_RESPONSE: usize = 1024 * 1024;
+const MAX_COVER_RESPONSE: usize = 2 * 1024 * 1024;
 const SESSION_FILE: &str = "hltb-session.dat";
 
 struct Http(*mut core::ffi::c_void);
@@ -189,4 +190,93 @@ pub fn load_cookie(dir: &Path) -> Result<String, String> {
 
 pub fn has_cookie(dir: &Path) -> bool {
     dir.join(SESSION_FILE).is_file()
+}
+
+fn get_bytes(path: &str, cookie: Option<&str>, accept: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let session = Http::new(unsafe {
+        WinHttpOpen(wide("Oyun Saat/0.3").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0)
+    })?;
+    if unsafe { WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 8000) } == 0 {
+        return Err("Ağ zaman aşımı ayarlanamadı.".into());
+    }
+    let connection = Http::new(unsafe { WinHttpConnect(session.0, wide(HOST).as_ptr(), 443, 0) })?;
+    let request = Http::new(unsafe {
+        WinHttpOpenRequest(connection.0, wide("GET").as_ptr(), wide(path).as_ptr(),
+            null(), null(), null(), WINHTTP_FLAG_SECURE)
+    })?;
+    let flags = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
+    if unsafe { WinHttpSetOption(request.0, WINHTTP_OPTION_DISABLE_FEATURE,
+        (&flags as *const u32).cast(), size_of::<u32>() as u32) } == 0
+    {
+        return Err("Bağlantı seçenekleri ayarlanamadı.".into());
+    }
+    let mut header_text = format!("Accept: {accept}\r\nReferer: https://{HOST}/\r\n");
+    if let Some(cookie) = cookie {
+        if !cookie.is_empty() && cookie.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            header_text.push_str(&format!("Cookie: {cookie}\r\n"));
+        }
+    }
+    let headers = wide(&header_text);
+    let response = unsafe {
+        WinHttpSendRequest(request.0, headers.as_ptr(), u32::MAX, null(), 0, 0, 0) != 0
+            && WinHttpReceiveResponse(request.0, null_mut()) != 0
+    };
+    if !response {
+        return Err("HowLongToBeat görsel isteği başarısız.".into());
+    }
+    let mut status = 0_u32;
+    let mut status_size = size_of::<u32>() as u32;
+    if unsafe { WinHttpQueryHeaders(request.0,
+        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, null(),
+        (&mut status as *mut u32).cast(), &mut status_size, null_mut()) } == 0
+    {
+        return Err("HowLongToBeat HTTP yanıtı okunamadı.".into());
+    }
+    if !(200..=299).contains(&status) {
+        return Err(format!("HowLongToBeat HTTP {status} döndürdü."));
+    }
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let mut length = 0;
+        if unsafe { WinHttpReadData(request.0, buffer.as_mut_ptr().cast(), buffer.len() as u32, &mut length) } == 0 {
+            return Err("Yanıt tamamlanamadı.".into());
+        }
+        if length == 0 { break; }
+        if bytes.len() + length as usize > max_bytes {
+            return Err("Kapak görseli çok büyük.".into());
+        }
+        bytes.extend_from_slice(&buffer[..length as usize]);
+    }
+    Ok(bytes)
+}
+
+/// Fetch a validated HowLongToBeat cover image over HTTPS from `howlongtobeat.com`.
+pub fn fetch_cover(
+    dir: &Path,
+    game_id: u64,
+    record_id: u64,
+    known_url: Option<&str>,
+) -> Result<(Vec<u8>, String), String> {
+    let mut cover_url = known_url.and_then(hltb::validate_cover_url);
+    if cover_url.is_none() && record_id > 0 {
+        if let Ok(cookie) = load_cookie(dir) {
+            if let Ok(bytes) = get_bytes(&format!("/submit/edit/{record_id}"), Some(&cookie), "text/html", MAX_RESPONSE) {
+                if let Ok(html) = std::str::from_utf8(&bytes) {
+                    cover_url = hltb::extract_cover_url(html);
+                }
+            }
+        }
+    }
+    if cover_url.is_none() && game_id > 0 {
+        if let Ok(bytes) = get_bytes(&format!("/game/{game_id}"), None, "text/html", MAX_RESPONSE) {
+            if let Ok(html) = std::str::from_utf8(&bytes) {
+                cover_url = hltb::extract_cover_url(html);
+            }
+        }
+    }
+    let cover_url = cover_url.ok_or_else(|| "Kapak görseli bulunamadı.".to_string())?;
+    let path = hltb::cover_path(&cover_url).ok_or("Kapak adresi geçersiz.")?;
+    let bytes = get_bytes(path, None, "image/jpeg, image/png, image/*;q=0.8", MAX_COVER_RESPONSE)?;
+    Ok((bytes, cover_url))
 }
