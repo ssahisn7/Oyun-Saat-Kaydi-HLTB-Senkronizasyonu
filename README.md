@@ -1,6 +1,6 @@
 # Oyun Saat
 
-Oyun Saat, Windows’ta oyun sürelerini arka planda kaydeder. GOG oyunları dahil, eklediğin oyunları mevcut kısayollarından açabilirsin. Uygulama sistem tepsisinde çalışır ve süreleri bilgisayarında saklar.
+Oyun Saat, Windows’ta oyun sürelerini arka planda kaydeder. Bunun asıl amacı gayri resmi edindiğin oyunların sürelerini kaydetmek. Uygulama sistem tepsisinde çalışır ve süreleri bilgisayarında saklar.
 
 **[Windows için OyunSaat.exe’yi indir](https://github.com/ssahisn7/oyun-saat/releases/download/v0.1.0/OyunSaat.exe)**
 
