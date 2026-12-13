@@ -1,0 +1,195 @@
+use crate::model::Link;
+use serde_json::{json, Value};
+
+const SITE: &str = "https://howlongtobeat.com";
+
+pub fn read_id(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|id| *id > 0)
+}
+
+pub fn user_id(answer: &Value) -> Option<u64> {
+    read_id(&answer["data"][0]["user_id"])
+}
+
+pub fn progress(payload: &Value) -> Option<u64> {
+    let progress = payload.pointer("/general/progress")?;
+    let mut total = 0_u64;
+    for (key, scale, max) in [
+        ("hours", 3600, 1_000_000),
+        ("minutes", 60, 59),
+        ("seconds", 1, 59),
+    ] {
+        let number = match progress.get(key)? {
+            Value::Null => 0,
+            Value::String(text) if text.is_empty() => 0,
+            Value::String(text) => text.parse().ok()?,
+            value => value.as_u64()?,
+        };
+        if number > max {
+            return None;
+        }
+        total += number * scale;
+    }
+    Some(total)
+}
+
+fn record_id(payload: &Value) -> Option<u64> {
+    read_id(&payload["submissionId"])
+}
+
+fn header<'a>(request: &'a Value, name: &str) -> Option<&'a str> {
+    request["headers"].as_array()?.iter().find_map(|item| {
+        item["name"].as_str()?.eq_ignore_ascii_case(name)
+            .then(|| item["value"].as_str()).flatten()
+    })
+}
+
+pub fn read_exchange(har: &Value, played_ms: u64) -> Result<(Link, String), &'static str> {
+    let entries = har["log"]["entries"].as_array().ok_or("HAR okunamadı.")?;
+    let (entry, expected_id) = entries.iter().rev().find_map(|entry| {
+        let request = &entry["request"];
+        if request["method"] != "GET" || entry["response"]["status"].as_u64() != Some(200) {
+            return None;
+        }
+        Some((entry, edit_id(request["url"].as_str()?)?))
+    }).ok_or("Başarılı HowLongToBeat düzenleme sayfası bulunamadı.")?;
+    let request = &entry["request"];
+    let html = entry["response"]["content"]["text"].as_str()
+        .ok_or("Ağ kaydında düzenleme sayfasının içeriği bulunamadı.")?;
+    let payload = edit_data(html)?;
+    if record_id(&payload) != Some(expected_id) || !payload["adminId"].is_null() {
+        return Err("Oyun kaydının düzenleme kimliği doğrulanamadı.");
+    }
+    let game_id = read_id(&payload["gameId"]).ok_or("Oyun kimliği bulunamadı.")?;
+    let user_id = read_id(&payload["userId"]).ok_or("Profil kimliği bulunamadı.")?;
+    let base_seconds = progress(&payload).ok_or("Oynama süresi alanı okunamadı.")?;
+    let cookie_header = header(request, "cookie").ok_or("Oturum bilgisi bulunamadı.")?;
+    let cookie = cookie_header.split(';').map(str::trim).filter(|pair| {
+        pair.split_once('=').is_some_and(|(name, value)| {
+            matches!(name, "hltb_alive" | "hltb_online" | "hltb_view_list")
+                && !value.is_empty()
+                && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+        })
+    }).collect::<Vec<_>>().join("; ");
+    if !cookie.split("; ").any(|pair| pair.starts_with("hltb_alive=")) || cookie.len() > 2500 {
+        return Err("HowLongToBeat oturumu bulunamadı. Tarayıcıda giriş yapıp yeniden dene.");
+    }
+
+    Ok((Link {
+        record_id: expected_id,
+        user_id,
+        game_id,
+        base_seconds,
+        local_at_link_ms: played_ms,
+        confirmed_seconds: base_seconds,
+        pending_seconds: None,
+    }, cookie))
+}
+
+fn edit_id(url: &str) -> Option<u64> {
+    url.strip_prefix(SITE)?
+        .strip_prefix("/submit/edit/")?
+        .split(['?', '#'])
+        .next()?
+        .trim_end_matches('/')
+        .parse::<u64>()
+        .ok()
+        .filter(|id| *id > 0)
+}
+
+fn edit_data(html: &str) -> Result<Value, &'static str> {
+    let source = html.split_once("id=\"__NEXT_DATA__\"")
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .and_then(|(_, rest)| rest.split_once("</script>"))
+        .map(|(source, _)| source)
+        .ok_or("HowLongToBeat düzenleme sayfası okunamadı.")?;
+    let mut page: Value = serde_json::from_str(source)
+        .map_err(|_| "HowLongToBeat düzenleme verisi okunamadı.")?;
+    Ok(page.pointer_mut("/props/pageProps/editData")
+        .ok_or("HowLongToBeat düzenleme kaydı bulunamadı.")?.take())
+}
+
+pub fn read_edit_page(html: &str, link: &Link) -> Result<Value, &'static str> {
+    let payload = edit_data(html)?;
+    if record_id(&payload) != Some(link.record_id)
+        || read_id(&payload["userId"]) != Some(link.user_id)
+        || read_id(&payload["gameId"]) != Some(link.game_id)
+        || !payload["adminId"].is_null()
+        || progress(&payload).is_none()
+    {
+        return Err("Canlı oyun kaydının kimliği veya içeriği doğrulanamadı.");
+    }
+    Ok(payload)
+}
+
+pub fn request_body(mut payload: Value, seconds: u64) -> Value {
+    payload["general"]["progress"] = json!({
+        "hours": seconds / 3600,
+        "minutes": seconds / 60 % 60,
+        "seconds": seconds % 60,
+    });
+    payload
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Value {
+        let body = json!({
+            "submissionId": 17, "gameId": 22, "userId": 3, "adminId": null,
+            "general": {"progress": {"hours": "12", "minutes": null, "seconds": 0}},
+            "review": {"score": 90, "notes": "example"}
+        });
+        json!({"log":{"entries":[{
+            "request":{
+                "method":"GET", "url":format!("{SITE}/submit/edit/17"),
+                "headers":[{"name":"cookie","value":"hltb_alive=example; other=ignore"}]
+            },"response":{"status":200,"content":{"text":html(body)}}
+        }]}})
+    }
+
+    fn html(template: Value) -> String {
+        let page = json!({"props":{"pageProps":{"editData":template}}});
+        format!(r#"<script id="__NEXT_DATA__" type="application/json">{page}</script>"#)
+    }
+
+    #[test]
+    fn sends_absolute_total_and_leaves_other_fields_intact() {
+        let (link, cookie) = read_exchange(&fixture(), 5000).unwrap();
+        assert_eq!(link.record_id, 17);
+        assert_eq!(cookie, "hltb_alive=example");
+        let fixture = fixture();
+        let html = fixture["log"]["entries"][0]["response"]["content"]["text"].as_str().unwrap();
+        let template = edit_data(html).unwrap();
+        for _ in 0..2 {
+            let live = read_edit_page(html, &link).unwrap();
+            let body = request_body(live, link.target(2_405_000));
+            assert_eq!(body["general"]["progress"], json!({"hours":12,"minutes":40,"seconds":0}));
+            assert_eq!(body["review"], template["review"]);
+        }
+        assert_eq!(user_id(&json!({"data":[{"user_id":"3"}]})), Some(3));
+    }
+
+    #[test]
+    fn edit_page_rejects_a_different_account() {
+        let (link, _) = read_exchange(&fixture(), 0).unwrap();
+        let fixture = fixture();
+        let mut record = edit_data(fixture["log"]["entries"][0]["response"]["content"]["text"].as_str().unwrap()).unwrap();
+        record["userId"] = json!(5);
+        assert!(read_edit_page(&html(record), &link).is_err());
+    }
+
+    #[test]
+    fn rejects_new_entries_and_wrong_site() {
+        let mut entry = fixture();
+        entry["log"]["entries"][0]["request"]["url"] = json!(format!("{SITE}/submit/22"));
+        assert!(read_exchange(&entry, 0).is_err());
+        let mut entry = fixture();
+        entry["log"]["entries"][0]["request"]["url"] = json!("https://example.com/submit/edit/17");
+        assert!(read_exchange(&entry, 0).is_err());
+    }
+}

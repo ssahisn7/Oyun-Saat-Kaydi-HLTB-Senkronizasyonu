@@ -1,0 +1,32 @@
+[package]
+name = "oyun-saat"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+check-win = ["dep:windows-sys"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp",
+  "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem",
+  "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader",
+  "Win32_System_Registry", "Win32_System_WindowsProgramming", "Win32_System_Threading",
+  "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+windows-sys = { workspace = true, optional = true }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
