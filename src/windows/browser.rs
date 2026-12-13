@@ -15,6 +15,9 @@ use windows_sys::Win32::{
 };
 
 const READY: u32 = WM_APP + 33;
+const DEADLINE: usize = 1;
+const STARTUP_TIMEOUT_MS: u32 = 20_000;
+const COOKIE_TIMEOUT_MS: u32 = 12_000;
 const HOME: usize = 31;
 const FOOTER: i32 = 86;
 const HLTB: &str = "https://howlongtobeat.com";
@@ -59,6 +62,7 @@ pub fn choose(parent: HWND, profile: &Path) -> Result<Option<(u64, String)>, Str
     let (sender, receiver) = mpsc::channel();
     let events = sender.clone();
     webview::start(profile, move |result| publish(window, &events, Event::Environment(result)))?;
+    arm_timeout(window, STARTUP_TIMEOUT_MS)?;
     let mut controller = None::<Controller>;
     let mut collecting = false;
     while let Some(mut message) = modal.next() {
@@ -67,7 +71,7 @@ pub fn choose(parent: HWND, profile: &Path) -> Result<Option<(u64, String)>, Str
                 while let Ok(event) = receiver.try_recv() {
                     match event {
                         Event::Environment(result) => {
-                            let environment = result.map_err(|code| error("WebView2 başlatılamadı", code))?;
+                            let environment = result.map_err(webview::startup_error)?;
                             let events = sender.clone();
                             webview::attach(&environment, window, move |result| {
                                 publish(window, &events, Event::Controller(result));
@@ -77,6 +81,7 @@ pub fn choose(parent: HWND, profile: &Path) -> Result<Option<(u64, String)>, Str
                             let object = result.map_err(|code| error("HowLongToBeat penceresi açılamadı", code))?;
                             let view = Controller::new(object)
                                 .map_err(|code| error("HowLongToBeat penceresi açılamadı", code))?;
+                            unsafe { KillTimer(window, DEADLINE); }
                             resize(window, status, &view);
                             view.navigate(&format!("{HLTB}/login"))
                                 .map_err(|code| error("HowLongToBeat açılmadı", code))?;
@@ -87,6 +92,7 @@ pub fn choose(parent: HWND, profile: &Path) -> Result<Option<(u64, String)>, Str
                         Event::Cookies(record, result) => match result {
                             Ok(cookie) => return Ok(Some((record, cookie))),
                             Err(message) => {
+                                unsafe { KillTimer(window, DEADLINE); }
                                 collecting = false;
                                 set_status(status, &message);
                                 unsafe { EnableWindow(bind, 1); EnableWindow(home, 1); }
@@ -109,11 +115,22 @@ pub fn choose(parent: HWND, profile: &Path) -> Result<Option<(u64, String)>, Str
                 }) {
                     Ok(()) => {
                         collecting = true;
+                        arm_timeout(window, COOKIE_TIMEOUT_MS)?;
                         set_status(status, "Oturum kontrol ediliyor…");
                         unsafe { EnableWindow(bind, 0); EnableWindow(home, 0); }
                     }
                     Err(code) => set_status(status, &error("Oturum okunamadı", code)),
                 }
+            }
+            (true, WM_TIMER) if message.wParam == DEADLINE => {
+                let text = if collecting {
+                    "HowLongToBeat oturumu zamanında okunamadı. Bağlantıyı yeniden açıp dene."
+                } else if controller.is_none() {
+                    "Microsoft WebView2 giriş penceresi 20 saniye içinde açılmadı. WebView2 Runtime’ı kontrol edip tekrar dene."
+                } else {
+                    continue;
+                };
+                return Err(text.into());
             }
             (true, WM_APP_CANCEL) => break,
             (true, WM_APP_HOME) => {
@@ -128,6 +145,13 @@ pub fn choose(parent: HWND, profile: &Path) -> Result<Option<(u64, String)>, Str
         }
     }
     Ok(None)
+}
+
+fn arm_timeout(window: HWND, delay: u32) -> Result<(), String> {
+    if unsafe { SetTimer(window, DEADLINE, delay, None) } == 0 {
+        return Err("WebView2 zaman aşımı ayarlanamadı.".into());
+    }
+    Ok(())
 }
 
 fn set_status(control: HWND, text: &str) {

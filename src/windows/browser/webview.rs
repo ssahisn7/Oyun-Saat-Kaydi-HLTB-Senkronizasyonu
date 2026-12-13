@@ -1,8 +1,7 @@
 use super::super::{wide, wide_path};
 use std::{
     ffi::c_void,
-    fs,
-    path::{Path, PathBuf},
+    path::Path,
     ptr::{null, null_mut},
     sync::{atomic::{AtomicU32, Ordering}, OnceLock},
 };
@@ -206,78 +205,48 @@ unsafe fn navigate(view: Object, url: &str) -> Result<(), Hresult> {
     checked(unsafe { call(view, wide(url).as_ptr()) })
 }
 
-type OfficialLoader = unsafe extern "system" fn(*const u16, *const u16, Object, Object) -> Hresult;
-type RuntimeLoader = unsafe extern "system" fn(bool, i32, *const u16, Object, Object) -> Hresult;
-
-#[derive(Clone, Copy)]
-enum Loader {
-    Official(OfficialLoader),
-    Evergreen(RuntimeLoader),
-}
-
+type Loader = unsafe extern "system" fn(*const u16, *const u16, Object, Object) -> Hresult;
 static LOADER: OnceLock<Loader> = OnceLock::new();
 
-fn runtime_paths() -> Vec<PathBuf> {
-    let mut folders = Vec::new();
-    for base in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"].into_iter().filter_map(std::env::var_os) {
-        let folder = PathBuf::from(base).join("Microsoft").join("EdgeWebView").join("Application");
-        if let Ok(entries) = fs::read_dir(folder) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(version) = name.to_str().and_then(|version| {
-                    version.split('.').map(str::parse::<u32>).collect::<Result<Vec<_>, _>>().ok()
-                }) else { continue; };
-                let library = entry.path().join("EBWebView").join("x64").join("EmbeddedBrowserWebView.dll");
-                if version.len() == 4 && library.is_file() {
-                    folders.push((version, library));
-                }
-            }
-        }
+fn load() -> Result<Loader, String> {
+    if let Some(loader) = LOADER.get() {
+        return Ok(*loader);
     }
-    folders.sort_unstable_by(|left, right| right.0.cmp(&left.0));
-    folders.into_iter().map(|(_, path)| path).collect()
+    let path = std::env::current_exe()
+        .map_err(|_| "Oyun Saat’in çalıştığı klasör bulunamadı.")?
+        .with_file_name("WebView2Loader.dll");
+    if !path.is_file() {
+        return Err("WebView2Loader.dll bulunamadı. Windows paketini tamamen aç ve DLL ile OyunSaat.exe dosyasını aynı klasörde bırak.".into());
+    }
+    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+    let module = unsafe { LoadLibraryExW(wide_path(&path).as_ptr(), null_mut(), flags) };
+    if module.is_null() {
+        return Err(format!("WebView2Loader.dll yüklenemedi. {}", std::io::Error::last_os_error()));
+    }
+    let Some(symbol) = (unsafe {
+        GetProcAddress(module, c"CreateCoreWebView2EnvironmentWithOptions".as_ptr().cast())
+    }) else {
+        unsafe { FreeLibrary(module); }
+        return Err("WebView2Loader.dll beklenen Microsoft WebView2 yükleyicisi değil.".into());
+    };
+    let loader = unsafe { std::mem::transmute::<_, Loader>(symbol) };
+    // Keep the module loaded while WebView2 can still call its COM objects.
+    Ok(*LOADER.get_or_init(|| loader))
 }
 
-fn load() -> Result<Loader, String> {
-    if let Some(loader) = LOADER.get() { return Ok(*loader); }
-    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
-    if let Ok(exe) = std::env::current_exe() {
-        let path = exe.with_file_name("WebView2Loader.dll");
-        let module = unsafe { LoadLibraryExW(wide_path(&path).as_ptr(), null_mut(), flags) };
-        if !module.is_null() {
-            if let Some(symbol) = unsafe { GetProcAddress(module, c"CreateCoreWebView2EnvironmentWithOptions".as_ptr().cast()) } {
-                let loader = Loader::Official(unsafe { std::mem::transmute::<_, OfficialLoader>(symbol) });
-                return Ok(*LOADER.get_or_init(|| loader));
-            }
-            unsafe { FreeLibrary(module); }
-        }
+pub fn startup_error(code: Hresult) -> String {
+    if code as u32 == 0x80070002 {
+        return "Microsoft Edge WebView2 Runtime bulunamadı. Microsoft’un x64 WebView2 Runtime bileşenini yükleyip tekrar dene.".into();
     }
-    // Evergreen exposes this entry point in the installed runtime to support direct startup.
-    // The SDK loader above takes priority when supplied next to the application.
-    for path in runtime_paths() {
-        let module = unsafe { LoadLibraryExW(wide_path(&path).as_ptr(), null_mut(), flags) };
-        if !module.is_null() {
-            if let Some(symbol) = unsafe { GetProcAddress(module, c"CreateWebViewEnvironmentWithOptionsInternal".as_ptr().cast()) } {
-                let loader = Loader::Evergreen(unsafe { std::mem::transmute::<_, RuntimeLoader>(symbol) });
-                return Ok(*LOADER.get_or_init(|| loader));
-            }
-            unsafe { FreeLibrary(module); }
-        }
-    }
-    Err("Microsoft Edge WebView2 Runtime bulunamadı. Windows'a WebView2 Runtime kurup tekrar dene.".into())
+    format!("WebView2 başlatılamadı (0x{:08X}).", code as u32)
 }
 
 pub fn start(profile: &Path, done: impl Fn(Result<Com, Hresult>) + 'static) -> Result<(), String> {
     let loader = load()?;
     let path = wide_path(profile);
     let completion = object_callback(ENVIRONMENT, done);
-    let code = unsafe {
-        match loader {
-            Loader::Official(start) => start(null(), path.as_ptr(), null_mut(), completion.0),
-            Loader::Evergreen(start) => start(true, 0, path.as_ptr(), null_mut(), completion.0),
-        }
-    };
-    checked(code).map_err(|code| format!("WebView2 başlatılamadı (0x{:08X}).", code as u32))
+    let code = unsafe { loader(null(), path.as_ptr(), null_mut(), completion.0) };
+    checked(code).map_err(startup_error)
 }
 
 pub fn attach(environment: &Com, parent: HWND, done: impl Fn(Result<Com, Hresult>) + 'static) -> Result<(), Hresult> {

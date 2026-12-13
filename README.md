@@ -26,7 +26,7 @@ Oyun Saat, eşleştirdiğin profil kaydına bağlantıdan sonraki oynama süreni
 2. Açılan pencerede HowLongToBeat’e giriş yap. Profilinde oyunun **Düzenle** sayfasını aç.
 3. **Bu kaydı bağla** düğmesine basıp gösterilen oyun adını ve süreyi onayla.
 
-Giriş penceresi Windows’un WebView2 bileşenini kullanır. Oturum süresi dolarsa aynı oyunu aynı kayıtla tekrar eşleştir. Gönderim başarısız olursa süre bilgisayarında kalır.
+Giriş penceresi Microsoft Edge WebView2 Runtime’ı kullanır. Windows ZIP paketini açıp `OyunSaat.exe` ile `WebView2Loader.dll` dosyalarını aynı klasörde bırak. Oturum süresi dolarsa aynı oyunu aynı kayıtla tekrar eşleştir. Gönderim başarısız olursa süre bilgisayarında kalır.
 
 <details>
 <summary>v0.1.0 için HAR ile bağlantı</summary>
@@ -40,4 +40,4 @@ Giriş penceresi Windows’un WebView2 bileşenini kullanır. Oturum süresi dol
 
 ## Kaynaktan derleme
 
-Windows’ta Rust ve Visual Studio Build Tools’un C++ masaüstü araçlarıyla `build-windows.cmd` dosyasını çalıştır. Uygulama `dist\OyunSaat.exe` konumuna yazılır.
+Windows’ta Rust ve Visual Studio Build Tools’un C++ masaüstü araçlarıyla `build-windows.cmd` dosyasını çalıştır. Komut, Microsoft yükleyicisini NuGet’ten indirip `dist\OyunSaat-0.2.1-windows-x64.zip` paketini oluşturur. Elinde derlenmiş bir x64 EXE varsa yalnız paketleme için `package-windows.ps1 -ExePath <dosya>` komutunu çalıştır.
