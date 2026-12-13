@@ -33,7 +33,7 @@ use windows_sys::Win32::{
     },
 };
 
-const HEADER_PNG: &[u8] = include_bytes!("../../assets/header.png");
+const HERO_PNG: &[u8] = include_bytes!("../../assets/hero-bg.png");
 
 const PIXEL_FORMAT_32BPP_ARGB: i32 =
     (10 | (32 << 8) | PixelFormatAlpha | PixelFormatGDI | PixelFormatCanonical) as i32;
@@ -41,9 +41,15 @@ const PIXEL_FORMAT_32BPP_PARGB: i32 =
     (11 | (32 << 8) | PixelFormatAlpha | PixelFormatPAlpha | PixelFormatGDI) as i32;
 
 pub const CLIENT_W: i32 = 760;
-pub const CLIENT_H: i32 = 560;
+const HERO_Y: i32 = 46;
+const HERO_H: i32 = 240;
+const STATS_Y: i32 = HERO_Y + HERO_H + 8;
+const STATS_H: i32 = 92;
+pub const BUTTON_Y: i32 = LIST_Y + LIST_H + 9;
+pub const STATUS_Y: i32 = BUTTON_Y + 44;
+pub const CLIENT_H: i32 = STATUS_Y + 38;
 pub const LIST_X: i32 = 15;
-pub const LIST_Y: i32 = 255;
+pub const LIST_Y: i32 = STATS_Y + STATS_H + 9;
 pub const LIST_W: i32 = 730;
 pub const LIST_H: i32 = 214;
 pub const ROW_H: i32 = 60;
@@ -471,7 +477,7 @@ impl Drop for BackBuffer {
 /// Holds GDI/GDI+ resources only while the main window is visible.
 pub struct UiResources {
     _gdip: GdiPlusSession,
-    header_bmp: Option<(HBITMAP, i32, i32)>,
+    hero_bmp: Option<(HBITMAP, i32, i32)>,
     pub br_cream: HBRUSH,
     font_title: HFONT,
     font_ver: HFONT,
@@ -513,10 +519,10 @@ fn make_font(height: i32, weight: i32, mono: bool) -> HFONT {
 impl UiResources {
     pub fn new() -> Option<Self> {
         let gdip = GdiPlusSession::acquire()?;
-        let header_bmp = decode_opaque_hbitmap(HEADER_PNG, 0xFF00_0000 | ((0x17 << 16) | (0x1E << 8) | 0x35));
+        let hero_bmp = decode_opaque_hbitmap(HERO_PNG, 0xFF00_0000 | ((0x17 << 16) | (0x1E << 8) | 0x35));
         Some(Self {
             _gdip: gdip,
-            header_bmp,
+            hero_bmp,
             br_cream: unsafe { CreateSolidBrush(CREAM) },
             font_title: make_font(-19, FW_BOLD as i32, false),
             font_ver: make_font(-12, FW_SEMIBOLD as i32, true),
@@ -573,7 +579,8 @@ impl UiResources {
         hero_name: &str,
         hero_time: &str,
         any_running: bool,
-        has_games: bool,
+        games: &[Game],
+        today: model::LocalDay,
         activity: &str,
     ) {
         let Some(dc) = BackBuffer::ensure(&mut self.back_buf, hdc, w, h) else {
@@ -592,7 +599,7 @@ impl UiResources {
                 "Oyun Saat",
                 42,
                 8,
-                160,
+                156,
                 34,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
@@ -601,7 +608,7 @@ impl UiResources {
                 self.font_ver,
                 MUTED,
                 concat!("v", env!("CARGO_PKG_VERSION")),
-                142,
+                160,
                 13,
                 220,
                 34,
@@ -629,30 +636,27 @@ impl UiResources {
 
             // 2. Hero navy panel with retro notched orange pixel frame
             let hx = 14;
-            let hy = 46;
-            let hw = w - 28;
-            let hh = 200;
-            draw_notched_hero_frame(dc, hx, hy, hw, hh);
-
-            // Right illustration: assets/header.png (188x89) scaled 2x = 376x178
-            if let Some((bmp, bw, bh)) = self.header_bmp {
-                let dst_w = bw * 2;
-                let dst_h = bh * 2;
-                let dst_x = hx + hw - dst_w - 10;
-                let dst_y = hy + (hh - dst_h) / 2;
+            let hy = HERO_Y;
+            let hw = CLIENT_W - 28;
+            fill_solid(dc, hx, hy, hw, HERO_H, NAVY);
+            if let Some((bmp, bw, bh)) = self.hero_bmp {
                 let mem = CreateCompatibleDC(dc);
                 if !mem.is_null() {
                     let old = SelectObject(mem, bmp);
                     SetStretchBltMode(dc, COLORONCOLOR as i32);
-                    StretchBlt(dc, dst_x, dst_y, dst_w, dst_h, mem, 0, 0, bw, bh, SRCCOPY);
+                    StretchBlt(dc, hx, hy, bw * 2, bh * 2, mem, 0, 0, bw, bh, SRCCOPY);
                     SelectObject(mem, old);
                     DeleteDC(mem);
                 }
             }
 
+            draw_notched_hero_frame(dc, hx, hy, hw, HERO_H);
+            fill_solid(dc, hx + 12, hy + 32, 316, 176, NAVY);
+            draw_rect_border_thick(dc, hx + 12, hy + 32, 316, 176, SEG_OFF, 2);
+
             // Left hero text + 7-segment HH:MM:SS counter
             let text_left = hx + 22;
-            let text_right = hx + hw - 394;
+            let text_right = hx + 318;
             let eyebrow_color = if any_running { MINT } else { PEACH };
             draw_text_rect(
                 dc,
@@ -660,9 +664,9 @@ impl UiResources {
                 eyebrow_color,
                 eyebrow,
                 text_left,
-                hy + 22,
-                text_right,
                 hy + 44,
+                text_right,
+                hy + 66,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             draw_text_rect(
@@ -671,16 +675,18 @@ impl UiResources {
                 CREAM,
                 hero_name,
                 text_left,
-                hy + 46,
+                hy + 68,
                 text_right,
-                hy + 84,
+                hy + 106,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
-            draw_seven_segment_clock(dc, hero_time, text_left, hy + 100, text_right - text_left, 64);
+            draw_seven_segment_clock(dc, hero_time, text_left, hy + 124, text_right - text_left, 64);
+
+            self.draw_stats(dc, games, today);
 
             // 3. List outer border (or empty state)
             draw_rect_border(dc, LIST_X - 1, LIST_Y - 1, LIST_W + 2, LIST_H + 2, DIVIDER);
-            if !has_games {
+            if games.is_empty() {
                 fill_solid(dc, LIST_X, LIST_Y, LIST_W, LIST_H, SURFACE);
                 draw_text_rect(
                     dc,
@@ -696,20 +702,51 @@ impl UiResources {
             }
 
             // 4. Bottom status strip (left of the "Varsayılan kapak" button)
-            draw_dot(dc, 16, 531, 8, if any_running { DOT_GREEN } else { ORANGE }, INK);
+            draw_dot(dc, 16, STATUS_Y + 9, 8, if any_running { DOT_GREEN } else { ORANGE }, INK);
             draw_text_rect(
                 dc,
                 self.font_status,
                 INK,
                 activity,
                 32,
-                522,
+                STATUS_Y,
                 596,
-                548,
+                STATUS_Y + 26,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
 
             BitBlt(hdc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+        }
+    }
+
+    fn draw_stats(&self, dc: HDC, games: &[Game], today: model::LocalDay) {
+        let y = STATS_Y;
+        let left = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+        for (x, width) in [(14, 214), (236, 510)] {
+            unsafe { fill_solid(dc, x, y, width, STATS_H, SURFACE); }
+            draw_rect_border_thick(dc, x, y, width, STATS_H, NAVY, 2);
+        }
+        let total = games.iter().map(|g| g.played_ms).fold(0, u64::saturating_add);
+        draw_text_rect(dc, self.font_eyebrow, MUTED, "Toplam", 26, y + 9, 220, y + 32, left);
+        draw_text_rect(dc, self.font_row_name, INK, &model::format_hours_minutes(total),
+            26, y + 33, 222, y + 74, left);
+
+        let days = model::last_7_days(today);
+        let totals = model::weekly_totals(games, &days);
+        let week = totals.iter().copied().fold(0, u64::saturating_add);
+        let caption = format!("Bu hafta: {}", model::format_hours_minutes(week));
+        draw_text_rect(dc, self.font_eyebrow, INK, &caption, 248, y + 4, 734, y + 25, left);
+
+        let peak = totals.into_iter().max().unwrap_or(0).max(1);
+        for (i, ms) in totals.into_iter().enumerate() {
+            let center = 278 + i as i32 * 71;
+            let height = if ms == 0 { 3 } else { (u128::from(ms) * 39 / u128::from(peak)).max(6) as i32 };
+            let bottom = y + 67;
+            let color = if i == 6 { ORANGE } else { MINT };
+            unsafe { fill_solid(dc, center - 17, bottom - height, 34, height, color); }
+            draw_rect_border(dc, center - 17, bottom - height, 34, height, NAVY);
+            draw_text_rect(dc, self.font_status, INK, days[i].weekday(), center - 30,
+                bottom + 1, center + 30, y + STATS_H - 3, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
         }
     }
 
@@ -912,7 +949,7 @@ impl Drop for UiResources {
         self.back_buf = None;
         self.row_buf = None;
         unsafe {
-            if let Some((bmp, _, _)) = self.header_bmp.take() {
+            if let Some((bmp, _, _)) = self.hero_bmp.take() {
                 DeleteObject(bmp);
             }
             for obj in [
@@ -1033,7 +1070,6 @@ fn draw_text_rect(
 
 fn draw_notched_hero_frame(dc: HDC, x: i32, y: i32, w: i32, h: i32) {
     unsafe {
-        fill_solid(dc, x, y, w, h, NAVY);
         // Outer navy pixel outline + 2px orange frame + corner pixel notches
         draw_rect_border_thick(dc, x + 3, y + 3, w - 6, h - 6, ORANGE, 2);
         let notch = 6;
@@ -1084,11 +1120,11 @@ fn draw_seven_segment_clock(dc: HDC, text: &str, x: i32, y: i32, max_w: i32, h: 
     if digit_count == 0 {
         return;
     }
-    let gap = 6;
+    let gap = if digit_count > 10 { 2 } else { 6 };
     let colon_w = 10;
     let total_gaps = (bytes.len() as i32 - 1).max(0) * gap;
-    let digit_w = ((max_w - colon_count * colon_w - total_gaps) / digit_count).clamp(18, 34);
-    let thick = (digit_w / 5).clamp(4, 7);
+    let digit_w = ((max_w - colon_count * colon_w - total_gaps) / digit_count).clamp(8, 34);
+    let thick = (digit_w / 5).clamp(2, 7);
 
     unsafe {
         let on_brush = CreateSolidBrush(MINT);

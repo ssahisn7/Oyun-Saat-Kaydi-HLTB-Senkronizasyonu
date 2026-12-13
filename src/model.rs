@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const MAX_CUSTOM_ICON_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_CUSTOM_ICON_DIM: u32 = 8192;
@@ -14,6 +15,8 @@ pub struct Game {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     pub played_ms: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub daily: BTreeMap<String, u64>,
     #[serde(default)]
     pub hltb: Option<Link>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -31,9 +34,13 @@ impl Game {
         self.display_name.as_deref().unwrap_or_else(|| self.file_name())
     }
 
-    pub fn observe(&mut self, running: bool, awake_ms: u64) -> bool {
-        if self.running && running {
+    pub fn observe(&mut self, running: bool, awake_ms: u64, today: LocalDay) -> bool {
+        if self.running && running && awake_ms > 0 {
             self.played_ms = self.played_ms.saturating_add(awake_ms);
+            let key = today.key();
+            prune_daily(&mut self.daily, today);
+            let ms = self.daily.entry(key).or_default();
+            *ms = ms.saturating_add(awake_ms);
         }
         let closed = self.running && !running;
         self.running = running;
@@ -60,6 +67,59 @@ impl Link {
         self.base_seconds
             .saturating_add(played_ms.saturating_sub(self.local_at_link_ms) / 1000)
     }
+}
+
+/// Gregorian calendar day relative to March 1 of year zero. Starting in
+/// March puts the leap day at the end of each four-year cycle.
+#[derive(Clone, Copy)]
+pub struct LocalDay(i32);
+
+impl LocalDay {
+    pub fn from_ymd(year: i32, month: i32, day: i32) -> Self {
+        let year = year - i32::from(month <= 2);
+        let month = (month + 9) % 12;
+        Self(365 * year + year.div_euclid(4) - year.div_euclid(100)
+            + year.div_euclid(400) + (153 * month + 2) / 5 + day - 1)
+    }
+
+    fn key(self) -> String {
+        let era = self.0.div_euclid(146097);
+        let day = self.0.rem_euclid(146097);
+        let year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
+        let ordinal = day - (365 * year + year / 4 - year / 100);
+        let march_month = (5 * ordinal + 2) / 153;
+        let day = ordinal - (153 * march_month + 2) / 5 + 1;
+        let month = (march_month + 2) % 12 + 1;
+        let year = 400 * era + year + i32::from(month <= 2);
+        format!("{year:04}-{month:02}-{day:02}")
+    }
+
+    pub fn weekday(self) -> &'static str {
+        // March 1 of year zero was a Wednesday.
+        ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"][(self.0 + 2).rem_euclid(7) as usize]
+    }
+}
+
+fn prune_daily(daily: &mut BTreeMap<String, u64>, today: LocalDay) {
+    let cutoff = LocalDay(today.0 - 400).key();
+    while daily.first_key_value().is_some_and(|(key, _)| key < &cutoff) {
+        daily.pop_first();
+    }
+}
+
+pub fn last_7_days(today: LocalDay) -> [LocalDay; 7] {
+    std::array::from_fn(|i| LocalDay(today.0 - 6 + i as i32))
+}
+
+pub fn weekly_totals(games: &[Game], days: &[LocalDay; 7]) -> [u64; 7] {
+    days.map(|day| {
+        let key = day.key();
+        games.iter().filter_map(|g| g.daily.get(&key)).copied().fold(0, u64::saturating_add)
+    })
+}
+
+pub fn format_hours_minutes(ms: u64) -> String {
+    format!("{} sa {} dk", ms / 3_600_000, ms / 60_000 % 60)
 }
 
 /// Format total seconds as `HH:MM:SS` (hours expand beyond 2 digits when >= 100).
@@ -158,6 +218,7 @@ mod tests {
             exe: "C:\\GOG\\game.exe".into(),
             display_name: None,
             played_ms: 0,
+            daily: BTreeMap::new(),
             hltb: None,
             custom_icon: None,
             running: false,
@@ -166,12 +227,14 @@ mod tests {
         game.display_name = Some("Kayıt adı".into());
         assert_eq!(game.name(), "Kayıt adı");
         assert_eq!(game.file_name(), "game.exe");
-        assert!(!game.observe(true, 3000));
-        assert!(!game.observe(true, 3000));
-        assert!(!game.observe(true, 0));
-        assert!(game.observe(false, 3000));
-        assert!(!game.observe(false, 3000));
+        let today = LocalDay::from_ymd(2024, 3, 1);
+        assert!(!game.observe(true, 3000, today));
+        assert!(!game.observe(true, 3000, today));
+        assert!(!game.observe(true, 0, today));
+        assert!(game.observe(false, 3000, today));
+        assert!(!game.observe(false, 3000, today));
         assert_eq!(game.played_ms, 3000);
+        assert_eq!(game.daily, BTreeMap::from([(today.key(), 3000)]));
     }
 
     #[test]
@@ -198,6 +261,48 @@ mod tests {
         let serialized = serde_json::to_string(&store).unwrap();
         assert!(!serialized.contains("custom_icon"));
         assert!(!serialized.contains("cover_image"));
+    }
+
+    #[test]
+    fn old_totals_survive_and_new_samples_use_the_local_day() {
+        let mut store: Store = serde_json::from_str(r#"{"games":[{"exe":"a","played_ms":9000},{"exe":"b","played_ms":0}]}"#).unwrap();
+        assert!(!serde_json::to_string(&store).unwrap().contains("daily"));
+        let today = LocalDay::from_ymd(2024, 1, 1);
+        let days = last_7_days(today);
+        for game in &mut store.games {
+            game.observe(true, 1000, days[5]);
+            game.observe(true, 2000, days[5]);
+            game.observe(true, 3000, today);
+        }
+        let saved = serde_json::to_vec(&store).unwrap();
+        let loaded: Store = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(loaded.games[0].played_ms, 14000);
+        assert_eq!(weekly_totals(&loaded.games, &days), [0, 0, 0, 0, 0, 4000, 6000]);
+    }
+
+    #[test]
+    fn week_crosses_calendar_boundaries() {
+        let week = last_7_days(LocalDay::from_ymd(2024, 1, 1));
+        assert_eq!(week.map(LocalDay::key), ["2023-12-26","2023-12-27","2023-12-28","2023-12-29","2023-12-30","2023-12-31","2024-01-01"]);
+        assert_eq!(week.map(LocalDay::weekday), ["Sal","Çar","Per","Cum","Cmt","Paz","Pzt"]);
+        for (year, last_feb) in [(1900, "1900-02-28"), (2000, "2000-02-29"), (2024, "2024-02-29")] {
+            assert_eq!(last_7_days(LocalDay::from_ymd(year, 3, 1))[5].key(), last_feb);
+        }
+    }
+
+    #[test]
+    fn prunes_only_dates_older_than_400_days() {
+        let today = LocalDay::from_ymd(2025, 1, 1);
+        let boundary = LocalDay(today.0 - 400).key();
+        let mut daily = BTreeMap::from([(LocalDay(today.0 - 401).key(), 1), (boundary.clone(), 2)]);
+        prune_daily(&mut daily, today);
+        assert_eq!(daily, BTreeMap::from([(boundary, 2)]));
+    }
+
+    #[test]
+    fn formats_total_hours_and_whole_minutes() {
+        assert_eq!(format_hours_minutes(59_999), "0 sa 0 dk");
+        assert_eq!(format_hours_minutes(128 * 3_600_000 + 42 * 60_000), "128 sa 42 dk");
     }
 
     #[test]

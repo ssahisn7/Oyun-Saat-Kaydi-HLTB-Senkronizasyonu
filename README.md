@@ -14,7 +14,7 @@ ZIP’i bir klasöre çıkar, `OyunSaat.exe` ile `WebView2Loader.dll` aynı klas
 2. Oyunu her zamanki kısayolundan başlat. Sayaç oyun açıldığında başlar, kapandığında durur.
 3. Pencereyi kapatınca takip sistem tepsisinde sürer ve Windows bildirimi görünür. Uygulamayı tamamen kapatmak için tepsi menüsünden **Çıkış**’ı seç.
 
-Yeni retro arayüzde aktif/seçili oyunun sayacı üst panelde görünür. Listede kapak görseli olarak özel PNG simge, bağlıysa HowLongToBeat kapağı veya `.exe` simgesi gösterilir. Listeden oyunu seçip **Adı değiştir** ile görünen adı düzenleyebilir, **Simge seç…** ile özel PNG simge atayabilir ya da **Varsayılan kapak** (veya satıra sağ tıklama menüsü) ile varsayılan kapağa dönebilirsin. Adı boş bırakırsan dosya adı görünür.
+Yeni retro arayüzde aktif/seçili oyunun sayacı üst panelde görünür. Toplam kartı tüm oyunların toplam süresini, haftalık grafik ise son yedi günün oynama sürelerini gösterir. Listede kapak görseli olarak özel PNG simge, bağlıysa HowLongToBeat kapağı veya `.exe` simgesi gösterilir. Listeden oyunu seçip **Adı değiştir** ile görünen adı düzenleyebilir, **Simge seç…** ile özel PNG simge atayabilir ya da **Varsayılan kapak** (veya satıra sağ tıklama menüsü) ile varsayılan kapağa dönebilirsin. Adı boş bırakırsan dosya adı görünür.
 
 Kısayol önce bir CMD dosyası veya launcher açıyorsa, oyunun kendisini seç. Oyun açıkken **Görev Yöneticisi → Ayrıntılar** bölümünde oyun işlemine sağ tıkla ve **Dosya konumunu aç** seçeneğini kullan.
 

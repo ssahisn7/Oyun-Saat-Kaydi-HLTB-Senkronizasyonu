@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT},
-    System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Registry::*,
+    System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Registry::*, SystemInformation::GetLocalTime,
         WindowsProgramming::QueryUnbiasedInterruptTime, Threading::*},
     Storage::FileSystem::*,
     UI::{
@@ -33,7 +33,7 @@ const CLASS: &str = "OyunSaat.Main";
 const TRAY: u32 = WM_APP + 1;
 const WM_APP_COVER_READY: u32 = WM_APP + 2;
 const INSTANCE_VERSION: u32 = WM_APP + 40;
-const INSTANCE_GENERATION: usize = 5;
+const INSTANCE_GENERATION: usize = 6;
 const OPEN: usize = 100;
 pub(super) const ADD: usize = 101;
 const LINK: usize = 102;
@@ -141,6 +141,12 @@ fn try_app<T>(f: impl FnOnce(&mut App) -> T) -> Result<Option<T>, ()> {
 
 fn info(window: HWND, text: &str) {
     unsafe { MessageBoxW(window, wide(text).as_ptr(), wide(TITLE).as_ptr(), MB_OK); }
+}
+
+fn local_day() -> model::LocalDay {
+    let mut time = SYSTEMTIME::default();
+    unsafe { GetLocalTime(&mut time); }
+    model::LocalDay::from_ymd(time.wYear.into(), time.wMonth.into(), time.wDay.into())
 }
 
 fn awake_ms() -> u64 {
@@ -401,10 +407,11 @@ impl App {
             }
             return false;
         };
+        let today = local_day();
         let mut closed = false;
         for (index, game) in self.store.games.iter_mut().enumerate() {
             let before = game.played_ms;
-            closed |= game.observe(running.contains(&index), elapsed);
+            closed |= game.observe(running.contains(&index), elapsed, today);
             self.dirty |= game.played_ms != before;
         }
         closed
@@ -570,6 +577,7 @@ fn add_game(window: HWND) {
                 exe: path.into(),
                 display_name: None,
                 played_ms: 0,
+                daily: Default::default(),
                 hltb: None,
                 custom_icon: None,
                 running: false,
@@ -1019,14 +1027,14 @@ fn make_ui(window: HWND) {
         gfx::LIST_H,
     );
     let btn_style = WS_TABSTOP | BS_OWNERDRAW as u32;
-    create("BUTTON", "+ Oyun ekle", btn_style, ADD, 14, 478, 116, 34);
-    create("BUTTON", "Adı değiştir", btn_style, RENAME, 136, 478, 104, 34);
-    create("BUTTON", "Simge seç…", btn_style, SET_ICON, 246, 478, 96, 34);
-    create("BUTTON", "HLTB bağla", btn_style, LINK, 348, 478, 100, 34);
-    create("BUTTON", "Gönder", btn_style, SYNC, 454, 478, 80, 34);
-    create("BUTTON", "Bağlantıyı kes", btn_style, UNLINK, 540, 478, 122, 34);
-    create("BUTTON", "Siteyi aç", btn_style, SITE, 668, 478, 78, 34);
-    let reset_btn = create("BUTTON", "Varsayılan kapak", btn_style, RESET_ICON, 606, 522, 140, 26);
+    create("BUTTON", "+ Oyun ekle", btn_style, ADD, 14, gfx::BUTTON_Y, 116, 34);
+    create("BUTTON", "Adı değiştir", btn_style, RENAME, 136, gfx::BUTTON_Y, 104, 34);
+    create("BUTTON", "Simge seç…", btn_style, SET_ICON, 246, gfx::BUTTON_Y, 96, 34);
+    create("BUTTON", "HLTB bağla", btn_style, LINK, 348, gfx::BUTTON_Y, 100, 34);
+    create("BUTTON", "Gönder", btn_style, SYNC, 454, gfx::BUTTON_Y, 80, 34);
+    create("BUTTON", "Bağlantıyı kes", btn_style, UNLINK, 540, gfx::BUTTON_Y, 122, 34);
+    create("BUTTON", "Siteyi aç", btn_style, SITE, 668, gfx::BUTTON_Y, 78, 34);
+    let reset_btn = create("BUTTON", "Varsayılan kapak", btn_style, RESET_ICON, 606, gfx::STATUS_Y, 140, 26);
 
     app(|app| {
         app.window = window;
@@ -1098,13 +1106,12 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                 let painted = try_app(|app| {
                     app.ensure_ui();
                     let any_running = app.store.games.iter().any(|g| g.running);
-                    let has_games = !app.store.games.is_empty();
                     let (eyebrow, hero) = app.hero_game();
                     let hero_name = hero.map(|g| g.name().to_owned()).unwrap_or_else(|| "Henüz oyun seçilmedi".into());
                     let hero_time = model::format_ms(hero.map_or(0, |g| g.played_ms));
                     let activity = app.activity.clone();
                     if let Some(ui) = &mut app.ui {
-                        ui.paint_window(hdc, cw, ch, eyebrow, &hero_name, &hero_time, any_running, has_games, &activity);
+                        ui.paint_window(hdc, cw, ch, eyebrow, &hero_name, &hero_time, any_running, &app.store.games, local_day(), &activity);
                     }
                 });
                 if painted.is_err() {
