@@ -32,16 +32,6 @@ Oyun Saat, eşleştirdiğin profil kaydına bağlantıdan sonraki oynama süreni
 
 Giriş penceresi Microsoft Edge WebView2 Runtime’ı kullanır. Windows ZIP paketini açıp `OyunSaat.exe` ile `WebView2Loader.dll` dosyalarını aynı klasörde bırak. Oturum sonraki oyunlar için Windows kullanıcı hesabına bağlı olarak saklanır. Süresi dolarsa **Giriş yap / yenile** düğmesini kullan. Seçili oyunun eşleştirmesini kaldırmak için **HLTB bağlantısını kes** düğmesine bas. Yerel süre kalır. Gönderim başarısız olursa süre bilgisayarında kalır.
 
-<details>
-<summary>v0.1.0 için HAR ile bağlantı</summary>
-
-1. Edge veya Chrome’da HowLongToBeat’e giriş yap. Profilindeki oyunun **Düzenle** sayfasını aç.
-2. **F12 → Ağ** sekmesini aç. Geliştirici araçlarının ayarlarında **Allow to generate HAR with sensitive data** seçeneğini aç ve sayfayı yenile.
-3. **Export HAR (with sensitive data)** ile dosyayı kaydet. Oyun Saat’te oyunu seçip **HLTB bağla…** ile dosyayı aç. Geliştirme sürümünde bu seçenek sistem tepsisi menüsündedir.
-4. HAR dosyası oturum bilgisi içerir. Bağlantıdan sonra sil.
-
-</details>
-
 ## Kaynaktan derleme
 
 Windows’ta Rust ve Visual Studio Build Tools’un C++ masaüstü araçlarıyla `build-windows.cmd` dosyasını çalıştır. Komut, Microsoft yükleyicisini NuGet’ten indirip `dist\OyunSaat-0.2.2-windows-x64.zip` paketini oluşturur. Elinde derlenmiş bir x64 EXE varsa yalnız paketleme için `package-windows.ps1 -ExePath <dosya>` komutunu çalıştır.
