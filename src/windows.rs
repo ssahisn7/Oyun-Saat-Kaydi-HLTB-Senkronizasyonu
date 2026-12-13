@@ -1,3 +1,5 @@
+mod browser;
+mod dialog;
 mod network;
 
 use crate::{hltb, model::{Game, Link, Store}};
@@ -15,7 +17,7 @@ use windows_sys::Win32::{
     System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Registry::*,
         WindowsProgramming::QueryUnbiasedInterruptTime, Threading::*},
     Storage::FileSystem::*,
-    UI::{Controls::Dialogs::*, Shell::*, WindowsAndMessaging::*},
+    UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::IsWindowEnabled, Shell::*, WindowsAndMessaging::*},
 };
 
 const TITLE: &str = "Oyun Saat";
@@ -29,6 +31,8 @@ const STARTUP: usize = 104;
 const QUIT: usize = 105;
 const SITE: usize = 106;
 const UNLINK: usize = 107;
+const RENAME: usize = 108;
+const LINK_HAR: usize = 109;
 const POLL_MS: u32 = 3_000;
 const CHECKPOINT_MS: u64 = 30_000;
 const RETRY_MS: u64 = 300_000;
@@ -50,6 +54,14 @@ struct App {
     dirty: bool,
     activity: String,
     sync: Option<Receiver<Vec<SyncResult>>>,
+    linking: Option<Receiver<Result<PendingLink, String>>>,
+}
+
+struct PendingLink {
+    index: usize,
+    link: Link,
+    title: String,
+    cookie: String,
 }
 
 struct SyncResult {
@@ -138,7 +150,7 @@ impl App {
         Ok(Self {
             store, dir, list: null_mut(), status: null_mut(),
             started: now, saved: now, retry_at: 0, dirty: false,
-            activity: "Takip açık".into(), sync: None,
+            activity: "Takip açık".into(), sync: None, linking: None,
         })
     }
 
@@ -252,7 +264,7 @@ impl App {
     }
 
     fn start_sync(&mut self, now: u64, force: bool) {
-        if self.sync.is_some() || (!force && now < self.retry_at) {
+        if self.sync.is_some() || self.linking.is_some() || (!force && now < self.retry_at) {
             return;
         }
         if self.store.games.iter().any(|game| game.running) {
@@ -312,7 +324,7 @@ fn running_games(games: &[Game]) -> io::Result<HashSet<usize>> {
     if snapshot == INVALID_HANDLE_VALUE { return Err(io::Error::last_os_error()); }
     let snapshot = Handle(snapshot);
     let mut row = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..unsafe { zeroed() } };
-    let names: Vec<_> = games.iter().map(|game| game.name().encode_utf16().collect::<Vec<_>>()).collect();
+    let names: Vec<_> = games.iter().map(|game| game.file_name().encode_utf16().collect::<Vec<_>>()).collect();
     let mut found = HashSet::new();
     let mut path = [0_u16; 32768];
     let mut available = unsafe { Process32FirstW(snapshot.0, &mut row) };
@@ -362,7 +374,7 @@ fn add_game(window: HWND) {
         }) {
             app.activity = "Bu oyun zaten listede.".into();
         } else {
-            app.store.games.push(Game { exe: path.into(), played_ms: 0, hltb: None, running: false });
+            app.store.games.push(Game { exe: path.into(), display_name: None, played_ms: 0, hltb: None, running: false });
             app.dirty = true;
             app.activity = "Oyun eklendi. Mevcut kısayolundan açabilirsin.".into();
             app.save_and_report();
@@ -382,9 +394,58 @@ fn choose_file(window: HWND, filter: &str) -> Option<PathBuf> {
     (unsafe { GetOpenFileNameW(file) } != 0).then(|| path_from_wide(&path))
 }
 
+fn rename_game(window: HWND) {
+    let Some((index, name)) = app(|app| {
+        app.selected().map(|index| {
+            let game = &app.store.games[index];
+            (index, game.name().to_owned())
+        })
+    }).flatten() else {
+        return info(window, "Adını değiştirmek için listeden bir oyun seç.");
+    };
+    let Some(name) = dialog::rename(window, &name) else { return; };
+    app(|app| {
+        let game = &mut app.store.games[index];
+        game.display_name = name.filter(|name| name != game.file_name());
+        app.dirty = true;
+        app.activity = "Oyun adı güncellendi.".into();
+        app.save_and_report();
+        app.refresh();
+    });
+}
+
 fn link_game(window: HWND) {
+    let Some((index, profile)) = app(|app| {
+        app.selected().filter(|_| app.sync.is_none() && app.linking.is_none())
+            .map(|index| (index, app.dir.join("hltb-browser")))
+    }).flatten() else {
+        return info(window, "Listeden bir oyun seç. Gönderim veya bağlantı sürüyorsa bitmesini bekle.");
+    };
+    let (record, cookie) = match browser::choose(window, &profile) {
+        Ok(Some(value)) => value,
+        Ok(None) => return,
+        Err(error) => return info(window, &error),
+    };
+    let (sender, receiver) = mpsc::channel();
+    let worker = std::thread::Builder::new().name("hltb-connect".into()).spawn(move || {
+        let result = network::Session::open(&cookie)
+            .and_then(|session| session.link(record))
+            .map(|(link, title)| PendingLink { index, link, title, cookie });
+        let _ = sender.send(result);
+    });
+    if worker.is_err() {
+        return info(window, "HowLongToBeat bağlantı işlemi başlatılamadı.");
+    }
+    app(|app| {
+        app.linking = Some(receiver);
+        app.activity = "HowLongToBeat kaydı doğrulanıyor…".into();
+        app.refresh();
+    });
+}
+
+fn link_game_from_har(window: HWND) {
     let Some((index, played_ms)) = app(|app| {
-        app.selected().filter(|_| app.sync.is_none()).map(|index| (index, app.store.games[index].played_ms))
+        app.selected().filter(|_| app.sync.is_none() && app.linking.is_none()).map(|index| (index, app.store.games[index].played_ms))
     }).flatten() else {
         return info(window, "Listeden oyun seç. Gönderim sürüyorsa bitmesini bekle.");
     };
@@ -399,12 +460,24 @@ fn link_game(window: HWND) {
         Ok(value) => value,
         Err(error) => return info(window, &format!("Bağlantı kurulamadı. {error}")),
     };
-    let answer = unsafe {
-        MessageBoxW(window, wide(&format!(
-            "Bu oyunu HowLongToBeat’teki {} numaralı kayıtla eşleştir?\n\nOyun kapanınca profilindeki oynama süresi güncellenecek.",
-            link.record_id)).as_ptr(), wide(TITLE).as_ptr(), MB_YESNO | MB_DEFBUTTON2)
+    confirm_link(window, PendingLink { index, link, title: "Profil kaydı".into(), cookie });
+}
+
+fn confirm_link(window: HWND, pending: PendingLink) {
+    let PendingLink { index, mut link, title, cookie } = pending;
+    let game = app(|app| {
+        app.store.games.get(index).map(|game| game.name().to_owned())
+    }).flatten();
+    let Some(game) = game else { return; };
+    let seconds = link.base_seconds;
+    let text = format!(
+        "Oyun Saat: {game}\nHowLongToBeat: {title} (#{}), {:02}:{:02}:{:02}\n\nBu oyunlar eşleştirilsin mi?",
+        link.record_id, seconds / 3600, seconds / 60 % 60, seconds % 60
+    );
+    let result = unsafe {
+        MessageBoxW(window, wide(&text).as_ptr(), wide(TITLE).as_ptr(), MB_YESNO | MB_DEFBUTTON2)
     };
-    if answer != IDYES { return; }
+    if result != IDYES { return; }
     let error = app(|app| -> Result<(), String> {
         if app.sync.is_some() {
             return Err("Gönderim sürüyor. Bitmesini bekle.".into());
@@ -414,8 +487,15 @@ fn link_game(window: HWND) {
         }) {
             return Err("Bu profil kaydı başka bir oyun için kullanılıyor.".into());
         }
+        if app.store.games.iter().enumerate().any(|(other, game)| {
+            other != index && game.hltb.as_ref().is_some_and(|previous| previous.user_id != link.user_id)
+        }) {
+            return Err("Diğer oyunlar başka bir HowLongToBeat hesabına bağlı.".into());
+        }
         network::save_cookie(&app.dir, &cookie)?;
-        let current = &mut app.store.games[index].hltb;
+        let game = &mut app.store.games[index];
+        link.local_at_link_ms = game.played_ms;
+        let current = &mut game.hltb;
         let same_link = current.as_ref().is_some_and(|previous| {
             previous.record_id == link.record_id && previous.user_id == link.user_id
                 && previous.game_id == link.game_id
@@ -434,7 +514,7 @@ fn link_game(window: HWND) {
 }
 
 fn unlink_game(window: HWND) {
-    let Some(index) = app(|app| app.selected().filter(|_| app.sync.is_none())).flatten() else {
+    let Some(index) = app(|app| app.selected().filter(|_| app.sync.is_none() && app.linking.is_none())).flatten() else {
         return info(window, "Listeden bir oyun seç. Gönderim sürüyorsa bitmesini bekle.");
     };
     let question = "Seçili oyunun HowLongToBeat bağlantısı kaldırılsın mı? Yerel süre korunur.";
@@ -514,7 +594,8 @@ fn menu(window: HWND) {
         if popup.is_null() { return; }
         for (id, text) in [
             (OPEN, "Oyun Saat'i aç"), (SYNC, "HowLongToBeat'e gönder"),
-            (STARTUP, "Windows ile başlatmayı değiştir"), (QUIT, "Çıkış")
+            (STARTUP, "Windows ile başlatmayı değiştir"),
+            (LINK_HAR, "Seçili oyunu HAR dosyasıyla bağla"), (QUIT, "Çıkış")
         ] {
             AppendMenuW(popup, MF_STRING, id, wide(text).as_ptr());
         }
@@ -534,6 +615,8 @@ fn command(window: HWND, id: usize) {
         OPEN => show(window),
         ADD => add_game(window),
         LINK => link_game(window),
+        LINK_HAR => link_game_from_har(window),
+        RENAME => rename_game(window),
         UNLINK => unlink_game(window),
         SYNC => { app(|app| { app.start_sync(awake_ms(), true); app.refresh(); }); }
         STARTUP => toggle_startup(window),
@@ -566,11 +649,12 @@ fn make_ui(window: HWND) {
     };
     let list = create("LISTBOX", "", WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOINTEGRALHEIGHT as u32,
         0, 12, 44, 568, 232);
-    create("BUTTON", "Oyun ekle…", WS_TABSTOP, ADD, 12, 10, 106, 26);
-    create("BUTTON", "HLTB bağla…", WS_TABSTOP, LINK, 124, 10, 108, 26);
-    create("BUTTON", "Gönder", WS_TABSTOP, SYNC, 238, 10, 74, 26);
-    create("BUTTON", "Siteyi aç", WS_TABSTOP, SITE, 318, 10, 78, 26);
-    create("BUTTON", "Bağlantıyı kaldır", WS_TABSTOP, UNLINK, 402, 10, 154, 26);
+    create("BUTTON", "Oyun ekle…", WS_TABSTOP, ADD, 12, 10, 88, 26);
+    create("BUTTON", "Adı değiştir…", WS_TABSTOP, RENAME, 106, 10, 92, 26);
+    create("BUTTON", "HLTB bağla…", WS_TABSTOP, LINK, 204, 10, 94, 26);
+    create("BUTTON", "Gönder", WS_TABSTOP, SYNC, 304, 10, 62, 26);
+    create("BUTTON", "Siteyi aç", WS_TABSTOP, SITE, 372, 10, 66, 26);
+    create("BUTTON", "Bağlantıyı kaldır", WS_TABSTOP, UNLINK, 444, 10, 136, 26);
     let status = create("STATIC", "", 0, 0, 12, 287, 568, 35);
     app(|app| {
         app.list = list;
@@ -597,16 +681,38 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
         }
         WM_TIMER => {
             let visible = unsafe { IsWindowVisible(window) } != 0;
-            app(|app| {
+            let available = unsafe { IsWindowEnabled(window) } != 0;
+            let linked = app(|app| {
                 let now = awake_ms();
                 let closed = app.sample(now);
                 app.finish_sync();
                 if closed || now.saturating_sub(app.saved) >= CHECKPOINT_MS {
                     app.save_and_report();
                 }
-                app.start_sync(now, false);
+                let linked = match app.linking.as_ref().filter(|_| available).map(Receiver::try_recv) {
+                    Some(Ok(result)) => {
+                        app.linking = None;
+                        Some(result)
+                    }
+                    Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                        app.linking = None;
+                        Some(Err("HowLongToBeat bağlantı işlemi kesildi.".into()))
+                    }
+                    _ => None,
+                };
+                if linked.is_none() {
+                    app.start_sync(now, false);
+                } else {
+                    app.activity = "Takip açık".into();
+                }
                 if visible { app.refresh(); }
-            });
+                linked
+            }).flatten();
+            match linked {
+                Some(Ok(link)) => confirm_link(window, link),
+                Some(Err(error)) => info(window, &error),
+                None => {}
+            }
             0
         }
         WM_CLOSE => {

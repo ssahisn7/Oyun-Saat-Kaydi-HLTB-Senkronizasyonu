@@ -57,6 +57,18 @@ impl Session {
         hltb::user_id(&response).ok_or_else(|| "HowLongToBeat oturumu doğrulanamadı.".into())
     }
 
+    pub fn link(&self, record_id: u64) -> Result<(Link, String), String> {
+        let user = self.profile()?;
+        let path = format!("/submit/edit/{record_id}");
+        let response = self.call("GET", &path, &path, &[])?;
+        let html = std::str::from_utf8(&response).map_err(|_| "HowLongToBeat sayfası okunamadı.")?;
+        let (link, title) = hltb::new_link(html, record_id, 0)?;
+        if link.user_id != user {
+            return Err("HowLongToBeat kaydı giriş yaptığın hesaba ait değil.".into());
+        }
+        Ok((link, title))
+    }
+
     fn edit_page(&self, path: &str, link: &Link) -> Result<Value, String> {
         let response = self.call("GET", path, path, &[])?;
         let html = std::str::from_utf8(&response).map_err(|_| "HowLongToBeat sayfası okunamadı.")?;

@@ -8,6 +8,8 @@ pub struct Store {
 #[derive(Deserialize, Serialize)]
 pub struct Game {
     pub exe: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub played_ms: u64,
     #[serde(default)]
     pub hltb: Option<Link>,
@@ -16,8 +18,12 @@ pub struct Game {
 }
 
 impl Game {
-    pub fn name(&self) -> &str {
+    pub fn file_name(&self) -> &str {
         self.exe.rsplit(['\\', '/']).next().unwrap_or(&self.exe)
+    }
+
+    pub fn name(&self) -> &str {
+        self.display_name.as_deref().unwrap_or_else(|| self.file_name())
     }
 
     pub fn observe(&mut self, running: bool, awake_ms: u64) -> bool {
@@ -57,11 +63,15 @@ mod tests {
     fn counts_only_intervals_with_a_running_game_at_both_samples() {
         let mut game = Game {
             exe: "C:\\GOG\\game.exe".into(),
+            display_name: None,
             played_ms: 0,
             hltb: None,
             running: false,
         };
         assert_eq!(game.name(), "game.exe");
+        game.display_name = Some("Kayıt adı".into());
+        assert_eq!(game.name(), "Kayıt adı");
+        assert_eq!(game.file_name(), "game.exe");
         assert!(!game.observe(true, 3000));
         assert!(!game.observe(true, 3000));
         assert!(!game.observe(true, 0));

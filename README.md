@@ -2,7 +2,7 @@
 
 Oyun Saat, Windows’ta oyun sürelerini arka planda kaydeder. Bunun asıl amacı gayri resmi edindiğin oyunların sürelerini kaydetmek. Uygulama sistem tepsisinde çalışır ve süreleri bilgisayarında saklar.
 
-**[Windows için OyunSaat.exe’yi indir](https://github.com/ssahisn7/oyun-saat/releases/download/v0.1.0/OyunSaat.exe)**
+**[Windows için yayımlanan v0.1.0 sürümünü indir](https://github.com/ssahisn7/oyun-saat/releases/download/v0.1.0/OyunSaat.exe)**
 
 ## Kullanım
 
@@ -12,16 +12,29 @@ Oyun Saat, Windows’ta oyun sürelerini arka planda kaydeder. Bunun asıl amac�
 
 Kısayol önce bir CMD dosyası veya launcher açıyorsa, oyunun kendisini seç. Oyun açıkken **Görev Yöneticisi → Ayrıntılar** bölümünde oyun işlemine sağ tıkla ve **Dosya konumunu aç** seçeneğini kullan.
 
+Geliştirme sürümünde listeden oyunu seçip **Adı değiştir…** ile görünen adı düzenleyebilirsin. Adı boş bırakırsan dosya adı görünür.
+
 ## HowLongToBeat (isteğe bağlı)
 
-Oyun Saat, eşleştirdiğin profil kaydına bağlantıdan sonraki oynama süreni ekler. Oyun kapanınca otomatik gönderim denenir. İlk bağlantı için tarayıcıdan bir ağ kaydı (HAR) gerekir.
+Oyun Saat, eşleştirdiğin profil kaydına bağlantıdan sonraki oynama süreni ekler. Oyun kapanınca otomatik gönderim denenir. **Gönder** düğmesiyle elle gönderim Windows’ta canlı hesapla doğrulandı.
 
-1. Edge veya Chrome’da HowLongToBeat’e giriş yap. Profilinde zaten bulunan oyunun **düzenleme** sayfasını aç. Adres `howlongtobeat.com/submit/edit/…` ile başlar.
-2. **F12 → Network (Ağ)** sekmesini aç. Geliştirici araçlarının ayarlarında **Allow to generate HAR with sensitive data** seçeneğini aç. Ağ listesini temizle ve **Ctrl+Shift+R** ile sayfayı yenile.
-3. **Export HAR (with sensitive data)** ile ağ kaydını kaydet. Oyun Saat’te oyunu seç, **HLTB bağla…** ile dosyayı aç ve gösterilen kayıt numarasını onayla.
-4. HAR dosyasını sil. Dosya oturum bilgisi içerir ve paylaşılmamalıdır.
+### Geliştirme sürümünde bağlantı
 
-**Gönder** düğmesiyle yapılan güncelleme Windows’ta canlı bir HowLongToBeat hesabında doğrulandı. Otomatik gönderim henüz doğrulanmadı. Gönderim başarısız olursa süre bilgisayarında kalır. Oturumun süresi dolarsa aynı kaydı yeni bir HAR dosyasıyla tekrar bağla.
+1. Oyun Saat’te oyunu seç ve **HLTB bağla…** düğmesine bas.
+2. Açılan pencerede HowLongToBeat’e giriş yap. Profilinde oyunun **Düzenle** sayfasını aç.
+3. **Bu kaydı bağla** düğmesine basıp gösterilen oyun adını ve süreyi onayla.
+
+Giriş penceresi Windows’un WebView2 bileşenini kullanır. Oturum süresi dolarsa aynı oyunu aynı kayıtla tekrar eşleştir. Gönderim başarısız olursa süre bilgisayarında kalır.
+
+<details>
+<summary>v0.1.0 için HAR ile bağlantı</summary>
+
+1. Edge veya Chrome’da HowLongToBeat’e giriş yap. Profilindeki oyunun **Düzenle** sayfasını aç.
+2. **F12 → Ağ** sekmesini aç. Geliştirici araçlarının ayarlarında **Allow to generate HAR with sensitive data** seçeneğini aç ve sayfayı yenile.
+3. **Export HAR (with sensitive data)** ile dosyayı kaydet. Oyun Saat’te oyunu seçip **HLTB bağla…** ile dosyayı aç. Geliştirme sürümünde bu seçenek sistem tepsisi menüsündedir.
+4. HAR dosyası oturum bilgisi içerir. Bağlantıdan sonra sil.
+
+</details>
 
 ## Kaynaktan derleme
 

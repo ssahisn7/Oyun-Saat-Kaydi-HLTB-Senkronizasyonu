@@ -59,6 +59,13 @@ pub fn read_exchange(har: &Value, played_ms: u64) -> Result<(Link, String), &'st
     let request = &entry["request"];
     let html = entry["response"]["content"]["text"].as_str()
         .ok_or("Ağ kaydında düzenleme sayfasının içeriği bulunamadı.")?;
+    let (link, _) = new_link(html, expected_id, played_ms)?;
+    let cookie_header = header(request, "cookie").ok_or("Oturum bilgisi bulunamadı.")?;
+    let cookie = session_cookie(cookie_header.split(';').filter_map(|pair| pair.trim().split_once('=')))?;
+    Ok((link, cookie))
+}
+
+pub fn new_link(html: &str, expected_id: u64, played_ms: u64) -> Result<(Link, String), &'static str> {
     let payload = edit_data(html)?;
     if record_id(&payload) != Some(expected_id) || !payload["adminId"].is_null() {
         return Err("Oyun kaydının düzenleme kimliği doğrulanamadı.");
@@ -66,18 +73,7 @@ pub fn read_exchange(har: &Value, played_ms: u64) -> Result<(Link, String), &'st
     let game_id = read_id(&payload["gameId"]).ok_or("Oyun kimliği bulunamadı.")?;
     let user_id = read_id(&payload["userId"]).ok_or("Profil kimliği bulunamadı.")?;
     let base_seconds = progress(&payload).ok_or("Oynama süresi alanı okunamadı.")?;
-    let cookie_header = header(request, "cookie").ok_or("Oturum bilgisi bulunamadı.")?;
-    let cookie = cookie_header.split(';').map(str::trim).filter(|pair| {
-        pair.split_once('=').is_some_and(|(name, value)| {
-            matches!(name, "hltb_alive" | "hltb_online" | "hltb_view_list")
-                && !value.is_empty()
-                && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
-        })
-    }).collect::<Vec<_>>().join("; ");
-    if !cookie.split("; ").any(|pair| pair.starts_with("hltb_alive=")) || cookie.len() > 2500 {
-        return Err("HowLongToBeat oturumu bulunamadı. Tarayıcıda giriş yapıp yeniden dene.");
-    }
-
+    let title = payload["title"].as_str().unwrap_or("Oyun kaydı").to_owned();
     Ok((Link {
         record_id: expected_id,
         user_id,
@@ -86,10 +82,44 @@ pub fn read_exchange(har: &Value, played_ms: u64) -> Result<(Link, String), &'st
         local_at_link_ms: played_ms,
         confirmed_seconds: base_seconds,
         pending_seconds: None,
-    }, cookie))
+    }, title))
 }
 
-fn edit_id(url: &str) -> Option<u64> {
+pub fn session_cookie<'a>(cookies: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<String, &'static str> {
+    let mut parts = Vec::new();
+    for (name, value) in cookies {
+        if matches!(name, "hltb_alive" | "hltb_online" | "hltb_view_list")
+            && !value.is_empty()
+            && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte) && byte != b';')
+            && !parts.iter().any(|(existing, _)| *existing == name)
+        {
+            parts.push((name, value));
+        }
+    }
+    if !parts.iter().any(|(name, _)| *name == "hltb_alive") {
+        return Err("HowLongToBeat oturumu bulunamadı. Önce giriş yap.");
+    }
+    let cookie = parts.into_iter().map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>().join("; ");
+    if cookie.len() > 2500 {
+        return Err("HowLongToBeat oturumu geçersiz.");
+    }
+    Ok(cookie)
+}
+
+#[cfg(any(windows, test, feature = "check-win"))]
+pub fn webview_cookie(data: &str) -> Result<String, &'static str> {
+    let data: Value = serde_json::from_str(data).map_err(|_| "HowLongToBeat oturumu okunamadı.")?;
+    let cookies = data["cookies"].as_array().ok_or("HowLongToBeat oturumu bulunamadı.")?;
+    session_cookie(cookies.iter().filter_map(|cookie| {
+        if !matches!(cookie["domain"].as_str(), Some("howlongtobeat.com" | ".howlongtobeat.com")) {
+            return None;
+        }
+        Some((cookie["name"].as_str()?, cookie["value"].as_str()?))
+    }))
+}
+
+pub fn edit_id(url: &str) -> Option<u64> {
     url.strip_prefix(SITE)?
         .strip_prefix("/submit/edit/")?
         .split(['?', '#'])
@@ -181,6 +211,20 @@ mod tests {
         let mut record = edit_data(fixture["log"]["entries"][0]["response"]["content"]["text"].as_str().unwrap()).unwrap();
         record["userId"] = json!(5);
         assert!(read_edit_page(&html(record), &link).is_err());
+    }
+
+    #[test]
+    fn webview_only_imports_howlongtobeat_session_cookies() {
+        let cookies = json!({"cookies": [
+            {"domain":"example.com","name":"hltb_alive","value":"foreign"},
+            {"domain":".howlongtobeat.com","name":"analytics","value":"ignore"},
+            {"domain":".howlongtobeat.com","name":"hltb_alive","value":"session"},
+            {"domain":"howlongtobeat.com","name":"hltb_online","value":"other"},
+        ]});
+        assert_eq!(webview_cookie(&cookies.to_string()), Ok("hltb_alive=session; hltb_online=other".into()));
+        assert!(webview_cookie(r#"{"cookies":[{"domain":"example.com","name":"hltb_alive","value":"foreign"}]}"#).is_err());
+        assert_eq!(edit_id("https://howlongtobeat.com/submit/edit/17"), Some(17));
+        assert!(edit_id("https://howlongtobeat.com.example.com/submit/edit/17").is_none());
     }
 
     #[test]
