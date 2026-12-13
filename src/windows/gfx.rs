@@ -42,14 +42,15 @@ const PIXEL_FORMAT_32BPP_PARGB: i32 =
 
 pub const CLIENT_W: i32 = 760;
 const HERO_Y: i32 = 46;
-const HERO_H: i32 = 240;
-const STATS_Y: i32 = HERO_Y + HERO_H + 8;
+const HERO_H: i32 = 366;
 const STATS_H: i32 = 92;
+// The stats cards sit translucently on the bottom of the hero image.
+const STATS_Y: i32 = HERO_Y + HERO_H - STATS_H - 14;
 pub const BUTTON_Y: i32 = LIST_Y + LIST_H + 9;
 pub const STATUS_Y: i32 = BUTTON_Y + 44;
 pub const CLIENT_H: i32 = STATUS_Y + 38;
 pub const LIST_X: i32 = 15;
-pub const LIST_Y: i32 = STATS_Y + STATS_H + 9;
+pub const LIST_Y: i32 = HERO_Y + HERO_H + 9;
 pub const LIST_W: i32 = 730;
 pub const LIST_H: i32 = 214;
 pub const ROW_H: i32 = 60;
@@ -651,12 +652,11 @@ impl UiResources {
             }
 
             draw_notched_hero_frame(dc, hx, hy, hw, HERO_H);
-            fill_solid(dc, hx + 12, hy + 32, 316, 176, NAVY);
-            draw_rect_border_thick(dc, hx + 12, hy + 32, 316, 176, SEG_OFF, 2);
+            alpha_fill(dc, hx + 12, hy + 32, 276, 168, NAVY, 150);
 
             // Left hero text + 7-segment HH:MM:SS counter
             let text_left = hx + 22;
-            let text_right = hx + 318;
+            let text_right = hx + 278;
             let eyebrow_color = if any_running { MINT } else { PEACH };
             draw_text_rect(
                 dc,
@@ -722,31 +722,31 @@ impl UiResources {
     fn draw_stats(&self, dc: HDC, games: &[Game], today: model::LocalDay) {
         let y = STATS_Y;
         let left = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-        for (x, width) in [(14, 214), (236, 510)] {
-            unsafe { fill_solid(dc, x, y, width, STATS_H, SURFACE); }
+        for (x, width) in [(28, 190), (CLIENT_W - 28 - 262, 262)] {
+            alpha_fill(dc, x, y, width, STATS_H, SURFACE, 200);
             draw_rect_border_thick(dc, x, y, width, STATS_H, NAVY, 2);
         }
         let total = games.iter().map(|g| g.played_ms).fold(0, u64::saturating_add);
-        draw_text_rect(dc, self.font_eyebrow, MUTED, "Toplam", 26, y + 9, 220, y + 32, left);
+        draw_text_rect(dc, self.font_eyebrow, MUTED, "Toplam", 40, y + 9, 210, y + 32, left);
         draw_text_rect(dc, self.font_row_name, INK, &model::format_hours_minutes(total),
-            26, y + 33, 222, y + 74, left);
+            40, y + 33, 212, y + 74, left);
 
         let days = model::last_7_days(today);
         let totals = model::weekly_totals(games, &days);
         let week = totals.iter().copied().fold(0, u64::saturating_add);
         let caption = format!("Bu hafta: {}", model::format_hours_minutes(week));
-        draw_text_rect(dc, self.font_eyebrow, INK, &caption, 248, y + 4, 734, y + 25, left);
+        draw_text_rect(dc, self.font_eyebrow, INK, &caption, CLIENT_W - 28 - 250, y + 4, CLIENT_W - 34, y + 25, left);
 
         let peak = totals.into_iter().max().unwrap_or(0).max(1);
         for (i, ms) in totals.into_iter().enumerate() {
-            let center = 278 + i as i32 * 71;
+            let center = CLIENT_W - 28 - 262 + 23 + i as i32 * 36;
             let height = if ms == 0 { 3 } else { (u128::from(ms) * 39 / u128::from(peak)).max(6) as i32 };
             let bottom = y + 67;
             let color = if i == 6 { ORANGE } else { MINT };
-            unsafe { fill_solid(dc, center - 17, bottom - height, 34, height, color); }
-            draw_rect_border(dc, center - 17, bottom - height, 34, height, NAVY);
-            draw_text_rect(dc, self.font_status, INK, days[i].weekday(), center - 30,
-                bottom + 1, center + 30, y + STATS_H - 3, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+            unsafe { fill_solid(dc, center - 12, bottom - height, 24, height, color); }
+            draw_rect_border(dc, center - 12, bottom - height, 24, height, NAVY);
+            draw_text_rect(dc, self.font_status, INK, days[i].weekday(), center - 18,
+                bottom + 1, center + 18, y + STATS_H - 3, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
         }
     }
 
@@ -996,6 +996,28 @@ fn load_cover_asset(dir: &Path, game: &Game) -> CoverAsset {
         return CoverAsset::Icon(icon);
     }
     CoverAsset::Fallback
+}
+
+/// Fill a rectangle with `color` at constant opacity `alpha` (0–255) over what is already drawn.
+fn alpha_fill(dc: HDC, x: i32, y: i32, w: i32, h: i32, color: u32, alpha: u8) {
+    unsafe {
+        let mem = CreateCompatibleDC(dc);
+        if mem.is_null() { return; }
+        let bmp = CreateCompatibleBitmap(dc, 1, 1);
+        if bmp.is_null() { DeleteDC(mem); return; }
+        let old = SelectObject(mem, bmp);
+        SetPixel(mem, 0, 0, color);
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: alpha,
+            AlphaFormat: 0,
+        };
+        AlphaBlend(dc, x, y, w, h, mem, 0, 0, 1, 1, blend);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+    }
 }
 
 unsafe fn fill_solid(dc: HDC, x: i32, y: i32, w: i32, h: i32, color: u32) {
