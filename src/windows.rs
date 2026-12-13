@@ -24,7 +24,7 @@ const TITLE: &str = concat!("Oyun Saat ", env!("CARGO_PKG_VERSION"));
 const CLASS: &str = "OyunSaat.Main";
 const TRAY: u32 = WM_APP + 1;
 const INSTANCE_VERSION: u32 = WM_APP + 40;
-const INSTANCE_GENERATION: usize = 3;
+const INSTANCE_GENERATION: usize = 4;
 const OPEN: usize = 100;
 const ADD: usize = 101;
 const LINK: usize = 102;
@@ -35,6 +35,7 @@ const SITE: usize = 106;
 const UNLINK: usize = 107;
 const RENAME: usize = 108;
 const LINK_HAR: usize = 109;
+const BROWSER_PROFILE: &str = "hltb-browser";
 const POLL_MS: u32 = 3_000;
 const CHECKPOINT_MS: u64 = 30_000;
 const RETRY_MS: u64 = 300_000;
@@ -275,6 +276,16 @@ impl App {
             }
             return;
         }
+        if !self.store.games.iter().any(|game| game.hltb.as_ref().is_some_and(|link| {
+            link.target(game.played_ms) > link.confirmed_seconds
+        })) {
+            if force { self.activity = "Gönderilmeyi bekleyen bağlı oyun yok.".into(); }
+            return;
+        }
+        if !network::has_cookie(&self.dir) {
+            if force { self.activity = "HowLongToBeat oturumu kapalı. Önce hesabına giriş yap.".into(); }
+            return;
+        }
         let mut jobs = Vec::new();
         for game in &mut self.store.games {
             let Some(link) = game.hltb.as_mut() else { continue; };
@@ -417,13 +428,14 @@ fn rename_game(window: HWND) {
 }
 
 fn link_game(window: HWND) {
-    let Some((index, profile)) = app(|app| {
+    let Some((index, dir)) = app(|app| {
         app.selected().filter(|_| app.sync.is_none() && app.linking.is_none())
-            .map(|index| (index, app.dir.join("hltb-browser")))
+            .map(|index| (index, app.dir.clone()))
     }).flatten() else {
         return info(window, "Listeden bir oyun seç. Gönderim veya bağlantı sürüyorsa bitmesini bekle.");
     };
-    let (record, cookie) = match browser::choose(window, &profile) {
+    let saved_cookie = network::load_cookie(&dir).ok();
+    let (record, cookie) = match browser::choose(window, &dir.join(BROWSER_PROFILE), saved_cookie.as_deref()) {
         Ok(Some(value)) => value,
         Ok(None) => return,
         Err(error) => return info(window, &error),
@@ -519,7 +531,10 @@ fn unlink_game(window: HWND) {
     let Some(index) = app(|app| app.selected().filter(|_| app.sync.is_none() && app.linking.is_none())).flatten() else {
         return info(window, "Listeden bir oyun seç. Gönderim sürüyorsa bitmesini bekle.");
     };
-    let question = "Seçili oyunun HowLongToBeat bağlantısı kaldırılsın mı? Yerel süre korunur.";
+    if !app(|app| app.store.games[index].hltb.is_some()).unwrap_or(false) {
+        return info(window, "Seçili oyunun HowLongToBeat bağlantısı yok.");
+    }
+    let question = "Seçili oyunun HowLongToBeat bağlantısı kesilsin mi? Yerel süre korunur.";
     if unsafe { MessageBoxW(window, wide(question).as_ptr(), wide(TITLE).as_ptr(), MB_YESNO | MB_DEFBUTTON2) } != IDYES {
         return;
     }
@@ -527,9 +542,6 @@ fn unlink_game(window: HWND) {
         if app.sync.is_none() {
             app.store.games[index].hltb = None;
             app.dirty = true;
-            if app.store.games.iter().all(|game| game.hltb.is_none()) {
-                let _ = fs::remove_file(app.dir.join("hltb-session.dat"));
-            }
             app.activity = "HowLongToBeat bağlantısı kaldırıldı.".into();
             app.save_and_report();
             app.refresh();
@@ -570,17 +582,34 @@ fn toggle_startup(window: HWND) {
     info(window, &message);
 }
 
+fn tray_data(window: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: 1,
+        ..unsafe { zeroed() }
+    }
+}
+
 fn tray(window: HWND, operation: u32) -> bool {
-    let mut data: NOTIFYICONDATAW = unsafe { zeroed() };
-    data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-    data.hWnd = window;
-    data.uID = 1;
+    let mut data = tray_data(window);
     data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     data.uCallbackMessage = TRAY;
     data.hIcon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
     let title = wide(TITLE);
     data.szTip[..title.len()].copy_from_slice(&title);
     unsafe { Shell_NotifyIconW(operation, &data) != 0 }
+}
+
+fn notify_background(window: HWND) {
+    let mut data = tray_data(window);
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = NIIF_INFO;
+    let title = wide("Oyun Saat arka planda açık");
+    let message = wide("Oyun süreleri kaydedilmeye devam ediyor. Tamamen kapatmak için sistem tepsisindeki Oyun Saat simgesine sağ tıklayıp Çıkış’ı seç.");
+    data.szInfoTitle[..title.len()].copy_from_slice(&title);
+    data.szInfo[..message.len()].copy_from_slice(&message);
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data); }
 }
 
 fn show(window: HWND) {
@@ -656,7 +685,7 @@ fn make_ui(window: HWND) {
     create("BUTTON", "HLTB bağla…", WS_TABSTOP, LINK, 204, 10, 94, 26);
     create("BUTTON", "Gönder", WS_TABSTOP, SYNC, 304, 10, 62, 26);
     create("BUTTON", "Siteyi aç", WS_TABSTOP, SITE, 372, 10, 66, 26);
-    create("BUTTON", "Bağlantıyı kaldır", WS_TABSTOP, UNLINK, 444, 10, 136, 26);
+    create("BUTTON", "HLTB bağlantısını kes", WS_TABSTOP, UNLINK, 444, 10, 136, 26);
     let status = create("STATIC", "", 0, 0, 12, 287, 568, 35);
     app(|app| {
         app.list = list;
@@ -703,10 +732,10 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                     }
                     _ => None,
                 };
-                if linked.is_none() {
-                    app.start_sync(now, false);
-                } else {
+                if linked.is_some() {
                     app.activity = "Takip açık".into();
+                } else if available {
+                    app.start_sync(now, false);
                 }
                 if visible { app.refresh(); }
                 linked
@@ -721,6 +750,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
         WM_CLOSE => {
             if tray(window, NIM_MODIFY) {
                 unsafe { ShowWindow(window, SW_HIDE); }
+                notify_background(window);
             } else {
                 command(window, QUIT);
             }

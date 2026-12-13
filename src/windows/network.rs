@@ -10,6 +10,7 @@ use windows_sys::Win32::{
 
 const HOST: &str = "howlongtobeat.com";
 const MAX_RESPONSE: usize = 1024 * 1024;
+const SESSION_FILE: &str = "hltb-session.dat";
 
 struct Http(*mut core::ffi::c_void);
 
@@ -174,13 +175,18 @@ fn protect(data: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
 
 pub fn save_cookie(dir: &Path, cookie: &str) -> Result<(), String> {
     let protected = protect(cookie.as_bytes(), true)?;
-    replace(&dir.join("hltb-session.dat"), &protected)
+    replace(&dir.join(SESSION_FILE), &protected)
         .map_err(|_| "Şifrelenmiş HowLongToBeat oturumu kaydedilemedi.".into())
 }
 
 pub fn load_cookie(dir: &Path) -> Result<String, String> {
-    let protected = fs::read(dir.join("hltb-session.dat"))
+    let protected = fs::read(dir.join(SESSION_FILE))
         .map_err(|_| "HowLongToBeat oturumu bulunamadı.".to_string())?;
     let decrypted = protect(&protected, false)?;
     String::from_utf8(decrypted).map_err(|_| "HowLongToBeat oturumu okunamadı.".into())
+}
+
+
+pub fn has_cookie(dir: &Path) -> bool {
+    dir.join(SESSION_FILE).is_file()
 }

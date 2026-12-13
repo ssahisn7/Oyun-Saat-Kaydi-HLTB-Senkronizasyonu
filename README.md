@@ -8,7 +8,7 @@ Oyun Saat, Windows’ta oyun sürelerini arka planda kaydeder. Bunun asıl amac�
 
 1. `OyunSaat.exe` dosyasını aç ve **Oyun ekle…** ile oyunun `.exe` dosyasını seç.
 2. Oyunu her zamanki kısayolundan başlat. Sayaç oyun açıldığında başlar, kapandığında durur.
-3. Oyun Saat’in penceresini kapatabilirsin. Takip sistem tepsisinde sürer.
+3. Pencereyi kapatınca takip sistem tepsisinde sürer ve Windows bildirimi görünür. Uygulamayı tamamen kapatmak için tepsi menüsünden **Çıkış**’ı seç.
 
 Kısayol önce bir CMD dosyası veya launcher açıyorsa, oyunun kendisini seç. Oyun açıkken **Görev Yöneticisi → Ayrıntılar** bölümünde oyun işlemine sağ tıkla ve **Dosya konumunu aç** seçeneğini kullan.
 
@@ -23,10 +23,10 @@ Oyun Saat, eşleştirdiğin profil kaydına bağlantıdan sonraki oynama süreni
 ### Geliştirme sürümünde bağlantı
 
 1. Oyun Saat’te oyunu seç ve **HLTB bağla…** düğmesine bas.
-2. Açılan pencerede HowLongToBeat’e giriş yap. Profilinde oyunun **Düzenle** sayfasını aç.
+2. İlk bağlantıda HowLongToBeat’e giriş yap. Profilinde oyunun **Düzenle** sayfasını aç.
 3. **Bu kaydı bağla** düğmesine basıp gösterilen oyun adını ve süreyi onayla.
 
-Giriş penceresi Microsoft Edge WebView2 Runtime’ı kullanır. Windows ZIP paketini açıp `OyunSaat.exe` ile `WebView2Loader.dll` dosyalarını aynı klasörde bırak. Oturum süresi dolarsa aynı oyunu aynı kayıtla tekrar eşleştir. Gönderim başarısız olursa süre bilgisayarında kalır.
+Giriş penceresi Microsoft Edge WebView2 Runtime’ı kullanır. Windows ZIP paketini açıp `OyunSaat.exe` ile `WebView2Loader.dll` dosyalarını aynı klasörde bırak. Oturum sonraki oyunlar için Windows kullanıcı hesabına bağlı olarak saklanır. Süresi dolarsa **Giriş yap / yenile** düğmesini kullan. Seçili oyunun eşleştirmesini kaldırmak için **HLTB bağlantısını kes** düğmesine bas. Yerel süre kalır. Gönderim başarısız olursa süre bilgisayarında kalır.
 
 <details>
 <summary>v0.1.0 için HAR ile bağlantı</summary>
@@ -40,4 +40,4 @@ Giriş penceresi Microsoft Edge WebView2 Runtime’ı kullanır. Windows ZIP pak
 
 ## Kaynaktan derleme
 
-Windows’ta Rust ve Visual Studio Build Tools’un C++ masaüstü araçlarıyla `build-windows.cmd` dosyasını çalıştır. Komut, Microsoft yükleyicisini NuGet’ten indirip `dist\OyunSaat-0.2.1-windows-x64.zip` paketini oluşturur. Elinde derlenmiş bir x64 EXE varsa yalnız paketleme için `package-windows.ps1 -ExePath <dosya>` komutunu çalıştır.
+Windows’ta Rust ve Visual Studio Build Tools’un C++ masaüstü araçlarıyla `build-windows.cmd` dosyasını çalıştır. Komut, Microsoft yükleyicisini NuGet’ten indirip `dist\OyunSaat-0.2.2-windows-x64.zip` paketini oluşturur. Elinde derlenmiş bir x64 EXE varsa yalnız paketleme için `package-windows.ps1 -ExePath <dosya>` komutunu çalıştır.

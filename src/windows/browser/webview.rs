@@ -297,7 +297,19 @@ impl Controller {
         unsafe { resize(self.controller.0, bounds); }
     }
 
-    pub fn cookies(&self, record: u64, done: impl Fn(Result<String, Hresult>) + 'static) -> Result<(), Hresult> {
+    pub fn cookies(&self, record: Option<u64>, done: impl Fn(Result<String, Hresult>) + 'static) -> Result<(), Hresult> {
+        let mut urls = vec![format!("{SITE}/"), format!("{SITE}/api/submit")];
+        if let Some(record) = record {
+            urls.push(format!("{SITE}/submit/edit/{record}"));
+        }
+        self.devtools("Network.getCookies", &serde_json::json!({ "urls": urls }).to_string(), done)
+    }
+
+    pub fn restore_cookies(&self, params: &serde_json::Value, done: impl Fn(Result<String, Hresult>) + 'static) -> Result<(), Hresult> {
+        self.devtools("Network.setCookies", &params.to_string(), done)
+    }
+
+    fn devtools(&self, method_name: &str, params: &str, done: impl Fn(Result<String, Hresult>) + 'static) -> Result<(), Hresult> {
         let completed = callback(&COMPLETION.unknown, DEVTOOLS, Some(Box::new(move |code, value| {
             done(checked(code).and_then(|()| {
                 if value.is_null() { Err(E_FAIL) } else { Ok(unsafe { read_utf16(value.cast()) }) }
@@ -305,11 +317,11 @@ impl Controller {
         })));
         let call: unsafe extern "system" fn(Object, *const u16, *const u16, Object) -> Hresult =
             unsafe { method(self.view.0, VIEW_DEVTOOLS) };
-        let params = wide(&format!(
-            r#"{{"urls":["{SITE}/","{SITE}/api/submit","{SITE}/submit/edit/{record}"]}}"#
-        ));
-        checked(unsafe { call(self.view.0, wide("Network.getCookies").as_ptr(), params.as_ptr(), completed.0) })
+        checked(unsafe {
+            call(self.view.0, wide(method_name).as_ptr(), wide(params).as_ptr(), completed.0)
+        })
     }
+
 }
 
 impl Drop for Controller {

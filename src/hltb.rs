@@ -119,6 +119,26 @@ pub fn webview_cookie(data: &str) -> Result<String, &'static str> {
     }))
 }
 
+#[cfg(any(windows, test, feature = "check-win"))]
+pub fn restore_cookie_params(header: &str) -> Result<Value, &'static str> {
+    let header = session_cookie(header.split(';').filter_map(|pair| pair.trim().split_once('=')))?;
+    let cookies = header.split("; ").filter_map(|cookie| {
+        let (name, value) = cookie.split_once('=')?;
+        if !matches!(name, "hltb_alive" | "hltb_online") {
+            return None;
+        }
+        Some(json!({
+            "name": name,
+            "value": value,
+            "url": format!("{SITE}/"),
+            "path": "/",
+            "secure": true,
+            "httpOnly": true,
+        }))
+    }).collect::<Vec<_>>();
+    Ok(json!({ "cookies": cookies }))
+}
+
 pub fn edit_id(url: &str) -> Option<u64> {
     url.strip_prefix(SITE)?
         .strip_prefix("/submit/edit/")?
@@ -225,6 +245,20 @@ mod tests {
         assert!(webview_cookie(r#"{"cookies":[{"domain":"example.com","name":"hltb_alive","value":"foreign"}]}"#).is_err());
         assert_eq!(edit_id("https://howlongtobeat.com/submit/edit/17"), Some(17));
         assert!(edit_id("https://howlongtobeat.com.example.com/submit/edit/17").is_none());
+    }
+
+    #[test]
+    fn restores_saved_auth_only_to_howlongtobeat() {
+        let restored = restore_cookie_params("hltb_alive=token=a; hltb_online=yes; hltb_view_list=list; other=ignored").unwrap();
+        let cookies = restored["cookies"].as_array().unwrap();
+        assert_eq!(cookies.len(), 2);
+        assert_eq!(cookies[0]["value"], "token=a");
+        for cookie in cookies {
+            assert_eq!(cookie["url"], "https://howlongtobeat.com/");
+            assert_eq!(cookie["secure"], true);
+            assert_eq!(cookie["httpOnly"], true);
+        }
+        assert!(restore_cookie_params("hltb_online=yes").is_err());
     }
 
     #[test]
