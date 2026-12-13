@@ -14,14 +14,14 @@ Kısayol önce bir CMD dosyası veya launcher açıyorsa, oyunun kendisini seç.
 
 ## HowLongToBeat (isteğe bağlı)
 
-Oyun Saat, eşleştirdiğin profil kaydına bağlantıdan sonraki oynama süreni ekler. Gönderim oyun kapanınca yapılır. Bu deneysel özellik ilk bağlantı için tarayıcıdan bir ağ kaydı (HAR) ister.
+Oyun Saat, eşleştirdiğin profil kaydına bağlantıdan sonraki oynama süreni ekler. Oyun kapanınca otomatik gönderim denenir. İlk bağlantı için tarayıcıdan bir ağ kaydı (HAR) gerekir.
 
 1. Edge veya Chrome’da HowLongToBeat’e giriş yap. Profilinde zaten bulunan oyunun **düzenleme** sayfasını aç. Adres `howlongtobeat.com/submit/edit/…` ile başlar.
 2. **F12 → Network (Ağ)** sekmesini aç. Geliştirici araçlarının ayarlarında **Allow to generate HAR with sensitive data** seçeneğini aç. Ağ listesini temizle ve **Ctrl+Shift+R** ile sayfayı yenile.
 3. **Export HAR (with sensitive data)** ile ağ kaydını kaydet. Oyun Saat’te oyunu seç, **HLTB bağla…** ile dosyayı aç ve gösterilen kayıt numarasını onayla.
 4. HAR dosyasını sil. Dosya oturum bilgisi içerir ve paylaşılmamalıdır.
 
-Gönderim başarısız olursa süre bilgisayarında kalır. **Gönder** düğmesiyle yeniden deneyebilirsin. Oturumun süresi dolarsa aynı kaydı yeni bir HAR dosyasıyla tekrar bağla.
+**Gönder** düğmesiyle yapılan güncelleme Windows’ta canlı bir HowLongToBeat hesabında doğrulandı. Otomatik gönderim henüz doğrulanmadı. Gönderim başarısız olursa süre bilgisayarında kalır. Oturumun süresi dolarsa aynı kaydı yeni bir HAR dosyasıyla tekrar bağla.
 
 ## Kaynaktan derleme
 
