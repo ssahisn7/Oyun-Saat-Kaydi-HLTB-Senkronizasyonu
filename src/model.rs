@@ -170,10 +170,15 @@ impl Link {
         self.pending_seconds = None;
     }
 
-    pub fn rebase(&mut self, seconds: u64, played_ms: u64) {
-        self.base_seconds = seconds;
+    /// Take `live` (the HLTB profile value) as the confirmed total but keep the
+    /// local change not sent yet (played time or a correction), so it is sent next.
+    pub fn rebase(&mut self, live: u64, played_ms: u64) {
+        // A pending value the server already shows counts as sent.
+        let sent = if self.pending_seconds == Some(live) { live } else { self.confirmed_seconds };
+        let unsent = i128::from(self.target(played_ms)) - i128::from(sent);
+        self.base_seconds = (i128::from(live) + unsent).clamp(0, i128::from(u64::MAX)) as u64;
         self.local_at_link_ms = played_ms;
-        self.confirm_sync(seconds);
+        self.confirm_sync(live);
     }
 }
 

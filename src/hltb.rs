@@ -363,12 +363,26 @@ mod tests {
         }));
         let seconds = progress(&read_edit_page(&live, &link).unwrap()).unwrap();
         assert_eq!(seconds, 46_862);
-        link.rebase(seconds, 10_000);
-        assert_eq!(link.confirmed_seconds, seconds);
-        assert_eq!(link.target(10_000), seconds);
-        assert_eq!(link.pending_seconds, None);
+        // The 5 s queued but not on the server stay unsent on top of the live value.
+        let mut unsent = link.clone();
+        unsent.rebase(seconds, 10_000);
+        assert_eq!(unsent.confirmed_seconds, seconds);
+        assert_eq!(unsent.pending_seconds, None);
+        assert_eq!(unsent.target(10_000), seconds + 5);
+        assert_eq!(unsent.target(12_000), seconds + 7);
+
+        // The pending value is what the server shows: nothing left to send.
+        let pending = link.pending_seconds.unwrap();
+        link.rebase(pending, 10_000);
+        assert_eq!(link.target(10_000), pending);
         assert!(!link.needs_sync(10_000));
-        assert_eq!(link.target(12_000), seconds + 2);
+
+        // A 30 min correction made before the refresh survives it.
+        let (mut cut, _) = read_exchange(&fixture(), 7_200_000).unwrap();
+        let live = cut.confirmed_seconds;
+        cut.rebase(live, 7_200_000 - 1_800_000);
+        assert_eq!(cut.target(5_400_000), live - 1800);
+        assert_eq!(cut.queue_sync(5_400_000), Some(live - 1800));
     }
 
     #[test]

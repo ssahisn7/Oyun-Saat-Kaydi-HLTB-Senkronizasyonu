@@ -878,7 +878,15 @@ fn subtract_game_time(window: HWND) {
         let removed = app.store.games[index].subtract_ms(minutes.saturating_mul(60_000));
         app.dirty |= removed > 0;
         app.activity = format!("Oyun süresinden {} çıkarıldı.", model::format_ms(removed));
-        app.save_and_report();
+        if app.save_and_report() && removed > 0 && app.store.games[index].hltb.is_some() {
+            // The correction is the user's decision, so it skips the post-close wait.
+            if app.any_running() {
+                app.activity = format!("Oyun süresinden {} çıkarıldı. HLTB'ye oyunlar kapanınca gönderilecek.",
+                    model::format_ms(removed));
+            } else {
+                app.start_sync(awake_ms(), true);
+            }
+        }
         app.refresh();
     });
 }
