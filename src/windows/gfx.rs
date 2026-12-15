@@ -481,6 +481,8 @@ pub struct UiResources {
     back_buf: Option<BackBuffer>,
     row_buf: Option<BackBuffer>,
     covers: HashMap<String, CoverAsset>,
+    /// Weekly bar shown in detail (hovered or clicked), 0 = six days ago.
+    pub week_day: Option<usize>,
 }
 
 fn make_font(height: i32, weight: i32, mono: bool) -> HFONT {
@@ -526,6 +528,7 @@ impl UiResources {
             back_buf: None,
             row_buf: None,
             covers: HashMap::new(),
+            week_day: None,
         })
     }
 
@@ -665,17 +668,24 @@ impl UiResources {
         let days = model::last_7_days(today);
         let totals = model::weekly_totals(games, &days);
         let week = totals.iter().copied().fold(0, u64::saturating_add);
-        let caption = format!("Bu hafta: {}", model::format_hours_minutes(week));
+        let caption = match self.week_day.filter(|&i| i < 7) {
+            Some(i) => format!("{}: {}", days[i].short_label(), model::format_hours_minutes(totals[i])),
+            None => format!("Bu hafta: {}", model::format_hours_minutes(week)),
+        };
         draw_text_rect(dc, self.font_eyebrow, INK, &caption, chart.x + 10, y + 3, chart.right() - 6, y + 21, left);
 
         let peak = totals.into_iter().max().unwrap_or(0).max(1);
         for (i, ms) in totals.into_iter().enumerate() {
-            let center = chart.x + 19 + i as i32 * 28;
+            let center = layout::week_column_center(chart, i);
             let height = if ms == 0 { 3 } else { (u128::from(ms) * 26 / u128::from(peak)).max(5) as i32 };
             let bottom = y + 50;
             let color = if i == 6 { ORANGE } else { MINT };
             unsafe { fill_solid(dc, center - 9, bottom - height, 18, height, color); }
-            draw_rect_border(dc, center - 9, bottom - height, 18, height, NAVY);
+            if self.week_day == Some(i) {
+                draw_rect_border_thick(dc, center - 11, bottom - height - 2, 22, height + 4, INK, 2);
+            } else {
+                draw_rect_border(dc, center - 9, bottom - height, 18, height, NAVY);
+            }
             draw_text_rect(dc, self.font_status, INK, days[i].weekday(), center - 14,
                 bottom + 1, center + 14, chart.bottom() - 3, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
         }

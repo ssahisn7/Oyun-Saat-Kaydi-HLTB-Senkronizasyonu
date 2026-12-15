@@ -207,6 +207,15 @@ impl LocalDay {
         format!("{year:04}-{month:02}-{day:02}")
     }
 
+    /// Short Turkish date such as `Pzt 14 Ara`.
+    pub fn short_label(self) -> String {
+        let key = self.key();
+        let month: usize = key[5..7].parse().unwrap_or(1);
+        let day: u32 = key[8..10].parse().unwrap_or(1);
+        let months = ["Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara"];
+        format!("{} {day} {}", self.weekday(), months[month.clamp(1, 12) - 1])
+    }
+
     pub fn weekday(self) -> &'static str {
         // March 1 of year zero was a Wednesday.
         ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"][(self.0 + 2).rem_euclid(7) as usize]
@@ -514,6 +523,8 @@ mod tests {
         let week = last_7_days(LocalDay::from_ymd(2024, 1, 1));
         assert_eq!(week.map(LocalDay::key), ["2023-12-26","2023-12-27","2023-12-28","2023-12-29","2023-12-30","2023-12-31","2024-01-01"]);
         assert_eq!(week.map(LocalDay::weekday), ["Sal","Çar","Per","Cum","Cmt","Paz","Pzt"]);
+        assert_eq!(week[0].short_label(), "Sal 26 Ara");
+        assert_eq!(LocalDay::from_ymd(2024, 2, 29).short_label(), "Per 29 Şub");
         for (year, last_feb) in [(1900, "1900-02-28"), (2000, "2000-02-29"), (2024, "2024-02-29")] {
             assert_eq!(last_7_days(LocalDay::from_ymd(year, 3, 1))[5].key(), last_feb);
         }

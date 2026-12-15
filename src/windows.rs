@@ -22,10 +22,11 @@ use windows_sys::Win32::{
         WindowsProgramming::QueryUnbiasedInterruptTime, Threading::*},
     Storage::FileSystem::*,
     UI::{
-        Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODT_BUTTON, ODT_LISTBOX},
+        Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODT_BUTTON, ODT_LISTBOX, WM_MOUSELEAVE},
         Controls::Dialogs::*,
         Input::{
-            KeyboardAndMouse::{EnableWindow, GetLastInputInfo, IsWindowEnabled, LASTINPUTINFO},
+            KeyboardAndMouse::{EnableWindow, GetLastInputInfo, IsWindowEnabled, LASTINPUTINFO,
+                TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
             XboxController::{XInputGetState, XINPUT_GAMEPAD, XINPUT_STATE},
         },
         Shell::*,
@@ -112,6 +113,8 @@ struct App {
     input_reader: InputReader,
     input: model::InputActivity,
     paused: bool,
+    week_hover: Option<usize>,
+    week_pinned: Option<usize>,
     dirty: bool,
     sizing: bool,
     activity: String,
@@ -292,6 +295,7 @@ impl App {
             store, dir, window: null_mut(), list: null_mut(), reset_btn: null_mut(), pause_btn: null_mut(),
             started: now, saved: now, retry_at: 0, send_after: now + SEND_DELAY_MS,
             input_reader: InputReader::default(), input: model::InputActivity::default(), paused: false,
+            week_hover: None, week_pinned: None,
             dirty: false, sizing: false,
             activity: "Takip açık".into(), sync: None, linking: None,
             ui: None, cover_rx: None, cover_attempted: HashSet::new(),
@@ -1310,6 +1314,21 @@ fn save_placement(window: HWND) {
     });
 }
 
+fn mouse_x(l: LPARAM) -> i32 {
+    (l & 0xffff) as i16 as i32
+}
+
+fn mouse_y(l: LPARAM) -> i32 {
+    ((l >> 16) & 0xffff) as i16 as i32
+}
+
+fn invalidate_weekly(window: HWND) {
+    if let Some(r) = client_layout(window).weekly {
+        let rc = RECT { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() };
+        unsafe { InvalidateRect(window, &rc, 0); }
+    }
+}
+
 fn client_layout(window: HWND) -> gfx::Layout {
     let mut rc = RECT::default();
     unsafe { GetClientRect(window, &mut rc); }
@@ -1441,6 +1460,42 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             0
         }
         WM_ERASEBKGND => 1,
+        WM_MOUSEMOVE => {
+            let day = client_layout(window).weekly_day_at(mouse_x(l), mouse_y(l));
+            let changed = app(|app| {
+                let changed = app.week_hover != day;
+                app.week_hover = day;
+                changed
+            }).unwrap_or(false);
+            if changed {
+                if day.is_some() {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: window,
+                        dwHoverTime: 0,
+                    };
+                    unsafe { TrackMouseEvent(&mut track); }
+                }
+                invalidate_weekly(window);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            if app(|app| app.week_hover.take().is_some()).unwrap_or(false) {
+                invalidate_weekly(window);
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            if let Some(day) = client_layout(window).weekly_day_at(mouse_x(l), mouse_y(l)) {
+                app(|app| {
+                    app.week_pinned = if app.week_pinned == Some(day) { None } else { Some(day) };
+                });
+                invalidate_weekly(window);
+            }
+            0
+        }
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = unsafe { zeroed() };
             let hdc = unsafe { BeginPaint(window, &mut ps) };
@@ -1459,6 +1514,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                         format!("HLTB'ye {} dk sonra gönderilecek", ms.div_ceil(60_000))
                     });
                     if let Some(ui) = &mut app.ui {
+                        ui.week_day = app.week_hover.or(app.week_pinned);
                         ui.paint_window(hdc, cw, ch, eyebrow, hero, any_running, tracking_status,
                             &app.store.games, local_day(), activity.as_deref().unwrap_or(&app.activity));
                     }

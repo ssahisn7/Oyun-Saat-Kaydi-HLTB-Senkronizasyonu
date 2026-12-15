@@ -43,7 +43,21 @@ pub struct Layout {
 pub const WEEK_W: i32 = 206;
 pub const WEEK_H: i32 = 70;
 
+/// Horizontal center of day `i` (0 = six days ago) in the weekly card.
+pub fn week_column_center(chart: Rect, i: usize) -> i32 {
+    chart.x + 19 + i as i32 * 28
+}
+
 impl Layout {
+    /// The weekly bar column under a client point, if any.
+    pub fn weekly_day_at(&self, x: i32, y: i32) -> Option<usize> {
+        let chart = self.weekly?;
+        if y < chart.y + 20 || y >= chart.bottom() || x < chart.x || x >= chart.right() {
+            return None;
+        }
+        (0..7).find(|&i| (x - week_column_center(chart, i)).abs() <= 14)
+    }
+
     pub fn new(w: i32, h: i32) -> Self {
         // Gradually return the compact controls to their full sizes.
         let extra = (h - MIN_H).clamp(0, 80);
@@ -78,9 +92,9 @@ impl Layout {
         let hero = Rect::new(14, header_h, w - 28, hero_h);
         let list = Rect::new(15, hero.bottom() + gap, w - 30, available - hero_h);
 
-        let text_h = (hero_h * 36 / 100).clamp(84, 150).min(hero_h - 10);
+        let text_h = (hero_h * 34 / 100).clamp(84, 142).min(hero_h - 10);
         let inset = ((hero_h - text_h) / 2).min((hero_h / 11).clamp(5, 32));
-        let text = Rect::new(26, hero.y + inset, (hero.w - 24).min(360), text_h);
+        let text = Rect::new(26, hero.y + inset, (hero.w - 24).min(342), text_h);
         let x = text.x + 10;
         let width = text.w - 20;
         let (eyebrow, name) = if text_h < 90 {
@@ -93,7 +107,7 @@ impl Layout {
         };
         let clock_label = Rect::new(x, name.bottom(), width - 140, 15);
         let clock_y = clock_label.bottom() + 2;
-        let clock = Rect::new(x, clock_y, clock_label.w, (text.bottom() - clock_y - 4).min(52));
+        let clock = Rect::new(x, clock_y, clock_label.w, (text.bottom() - clock_y - 4).min(49));
         let totals_y = clock_label.y + (clock.bottom() - clock_label.y - 32) / 2;
         let hero_total = Rect::new(clock.right() + 12, totals_y, 128, 16);
         let hero_hltb = Rect::new(hero_total.x, hero_total.bottom(), hero_total.w, 16);
@@ -174,5 +188,12 @@ mod tests {
         assert!(!weekly(760, 480));
         assert!(weekly(480, 800));
         assert!(!weekly(400, 800));
+        let l = verify(760, 650);
+        let chart = l.weekly.unwrap();
+        for i in 0..7 {
+            assert_eq!(l.weekly_day_at(week_column_center(chart, i), chart.bottom() - 10), Some(i));
+        }
+        assert_eq!(l.weekly_day_at(chart.x + 19, chart.y + 5), None);
+        assert_eq!(l.weekly_day_at(chart.x - 1, chart.bottom() - 10), None);
     }
 }
