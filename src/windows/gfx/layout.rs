@@ -28,13 +28,16 @@ pub struct Layout {
     pub badge: Rect,
     pub hero: Rect,
     pub text: Rect,
-    pub eyebrow: Option<Rect>,
+    pub eyebrow: Rect,
     pub name: Rect,
+    pub clock_label: Rect,
     pub clock: Rect,
+    pub hero_total: Rect,
+    pub hero_hltb: Rect,
     pub total: Option<Rect>,
     pub weekly: Option<Rect>,
     pub list: Rect,
-    pub buttons: [Rect; 8],
+    pub buttons: [Rect; 9],
     pub status: Rect,
 }
 
@@ -52,10 +55,10 @@ impl Layout {
         let version = Rect::new(160, 13, (badge.x - 162).min(60), 21);
         let status = Rect::new(14, h - footer_h + 4, w - 28, 26);
 
-        let mut buttons = [Rect::default(); 8];
+        let mut buttons = [Rect::default(); 9];
         let mut x = 14;
         let mut y = 0;
-        for (rect, width) in buttons.iter_mut().zip([116, 104, 96, 100, 80, 122, 78, 140]) {
+        for (rect, width) in buttons.iter_mut().zip([116, 104, 96, 100, 80, 122, 78, 140, 90]) {
             if x + width > w - 14 {
                 x = 14;
                 y += button_h + 6;
@@ -73,15 +76,25 @@ impl Layout {
         let hero = Rect::new(14, header_h, w - 28, hero_h);
         let list = Rect::new(15, hero.bottom() + gap, w - 30, available - hero_h);
 
-        let inset = (hero_h / 11).clamp(6, 32);
-        let text_h = (hero_h * 46 / 100).clamp(56, 200).min(hero_h - 10);
-        let text = Rect::new(26, hero.y + inset, (hero_h + 140).clamp(220, 276), text_h);
-        let clock_h = (text_h * 38 / 100).clamp(24, 76);
-        let clock = Rect::new(text.x + 10, text.bottom() - text_h / 14 - clock_h,
-            text.w - 20, clock_h);
-        let eyebrow = (text_h >= 96).then(|| Rect::new(clock.x, text.y + text_h / 14, clock.w, 22));
-        let name_y = eyebrow.map_or(text.y + 2, Rect::bottom);
-        let name = Rect::new(clock.x, name_y, clock.w, (clock.y - name_y - 2).min(40));
+        let text_h = (hero_h * 46 / 100).clamp(92, 200).min(hero_h - 10);
+        let inset = ((hero_h - text_h) / 2).min((hero_h / 11).clamp(5, 32));
+        let text = Rect::new(26, hero.y + inset, (hero.w - 24).min(420), text_h);
+        let x = text.x + 10;
+        let width = text.w - 20;
+        let (eyebrow, name) = if text_h < 90 {
+            let y = text.y + 3;
+            (Rect::new(x, y, 158, 17), Rect::new(x + 166, y, width - 166, 17))
+        } else {
+            let eyebrow = Rect::new(x, text.y + 6, width, 20);
+            let name = Rect::new(x, eyebrow.bottom(), width, (text_h / 5).clamp(24, 40));
+            (eyebrow, name)
+        };
+        let clock_label = Rect::new(x, name.bottom(), width - 140, 15);
+        let clock_y = clock_label.bottom() + 2;
+        let clock = Rect::new(x, clock_y, clock_label.w, (text.bottom() - clock_y - 4).min(76));
+        let totals_y = clock_label.y + (clock.bottom() - clock_label.y - 32) / 2;
+        let hero_total = Rect::new(clock.right() + 12, totals_y, 128, 16);
+        let hero_hltb = Rect::new(hero_total.x, hero_total.bottom(), hero_total.w, 16);
 
         let bottom = hero.bottom() - 14;
         let room = bottom - text.bottom() - 8;
@@ -92,7 +105,7 @@ impl Layout {
         let weekly = (room >= 92 && hero.w >= 28 + 190 + 12 + 262)
             .then(|| Rect::new(hero.right() - 14 - 262, bottom - 92, 262, 92));
 
-        Self { header, title, version, badge, hero, text, eyebrow, name, clock,
+        Self { header, title, version, badge, hero, text, eyebrow, name, clock_label, clock, hero_total, hero_hltb,
             total, weekly, list, buttons, status }
     }
 }
@@ -122,9 +135,7 @@ mod tests {
         panels.extend(l.total);
         panels.extend(l.weekly);
         check(l.hero, &panels);
-        let mut labels = vec![l.name, l.clock];
-        labels.extend(l.eyebrow);
-        check(l.text, &labels);
+        check(l.text, &[l.eyebrow, l.name, l.clock_label, l.clock, l.hero_total, l.hero_hltb]);
         assert!(l.list.h >= ROW_H * 2);
         assert!(l.weekly.is_none() || l.total.is_some());
         l
@@ -156,7 +167,7 @@ mod tests {
     fn wide_window_crops_hero_and_keeps_rows() {
         let l = verify(1920, 700);
         assert_eq!(l.list.h, ROW_H * 2);
-        assert_eq!(l.buttons[0].y, l.buttons[7].y);
+        assert_eq!(l.buttons[0].y, l.buttons[8].y);
     }
 
     #[test]

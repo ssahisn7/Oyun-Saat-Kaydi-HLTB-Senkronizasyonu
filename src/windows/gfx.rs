@@ -566,9 +566,9 @@ impl UiResources {
         w: i32,
         h: i32,
         eyebrow: &str,
-        hero_name: &str,
-        hero_time: &str,
+        hero_game: Option<&Game>,
         any_running: bool,
+        tracking_status: Option<&str>,
         games: &[Game],
         today: model::LocalDay,
         activity: &str,
@@ -589,10 +589,14 @@ impl UiResources {
             label(layout.title, self.font_title, INK, "Oyun Saat");
             label(layout.version, self.font_ver, MUTED, concat!("v", env!("CARGO_PKG_VERSION")));
             let mut badge = layout.badge;
-            draw_dot(dc, badge.x, badge.y + 7, 10, DOT_GREEN, INK);
+            let counting = any_running && tracking_status.is_none();
+            draw_dot(dc, badge.x, badge.y + 7, 10, if tracking_status.is_some() { ORANGE } else { DOT_GREEN }, INK);
             badge.x += 16;
             badge.w -= 16;
-            label(badge, self.font_status, INK, if any_running { "Oyun kaydediliyor" } else { "Takip açık" });
+            let badge_label = if counting { "Oyun kaydediliyor" } else if tracking_status.is_some() {
+                "Süre sayılmıyor"
+            } else { "Takip açık" };
+            label(badge, self.font_status, INK, badge_label);
 
             let hero = layout.hero;
             fill_solid(dc, hero.x, hero.y, hero.w, hero.h, NAVY);
@@ -612,13 +616,24 @@ impl UiResources {
             draw_notched_hero_frame(dc, hero.x, hero.y, hero.w, hero.h);
             let panel = layout.text;
             alpha_fill(dc, panel.x, panel.y, panel.w, panel.h, NAVY, 150);
-            if let Some(r) = layout.eyebrow {
-                label(r, self.font_eyebrow, if any_running { MINT } else { PEACH }, eyebrow);
-            }
+            label(layout.eyebrow, self.font_eyebrow, if counting { MINT } else { PEACH },
+                tracking_status.unwrap_or(eyebrow));
             let font = if layout.name.h < 30 { self.font_row_name } else { self.font_hero_name };
-            label(layout.name, font, CREAM, hero_name);
+            label(layout.name, font, CREAM, hero_game.map_or("Henüz oyun seçilmedi", Game::name));
+            let show_session = hero_game.is_some_and(|game| game.running || game.session_ms > 0);
+            label(layout.clock_label, self.font_pill, PEACH, if show_session { "Bu oturum" } else { "Toplam" });
+            let hero_time = model::format_ms(hero_game.map_or(0, |game| {
+                if show_session { game.session_ms } else { game.played_ms }
+            }));
             let clock = layout.clock;
-            draw_seven_segment_clock(dc, hero_time, clock.x, clock.y, clock.w, clock.h);
+            draw_seven_segment_clock(dc, &hero_time, clock.x, clock.y, clock.w, clock.h);
+            if let Some(game) = hero_game {
+                label(layout.hero_total, self.font_status, CREAM, &format!("Toplam: {}", model::format_ms(game.played_ms)));
+                if let Some(link) = &game.hltb {
+                    let time = model::format_hms(link.target(game.played_ms));
+                    label(layout.hero_hltb, self.font_status, CREAM, &format!("HLTB: {time}"));
+                }
+            }
             self.draw_stats(dc, &layout, games, today);
 
             let list = layout.list;
@@ -632,7 +647,7 @@ impl UiResources {
             }
 
             let mut status = layout.status;
-            draw_dot(dc, status.x + 2, status.y + 9, 8, if any_running { DOT_GREEN } else { ORANGE }, INK);
+            draw_dot(dc, status.x + 2, status.y + 9, 8, if counting { DOT_GREEN } else { ORANGE }, INK);
             status.x += 18;
             status.w -= 18;
             label(status, self.font_status, INK, activity);
@@ -779,13 +794,19 @@ impl UiResources {
             time_x,
             6,
             time_right,
-            rh - 6,
-            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            if game.hltb.is_some() { rh / 2 + 1 } else { rh - 6 },
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
+        if let Some(link) = &game.hltb {
+            let time = model::format_hms(link.target(game.played_ms));
+            draw_text_rect(dc, self.font_status, INK, &format!("HLTB {time}"),
+                time_x, rh / 2 + 1, time_right, rh - 6,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
 
         if pill_w > 0 {
             let (pill_bg, pill_border, pill_text, pill_fg) = match &game.hltb {
-                Some(link) if link.target(game.played_ms) > link.confirmed_seconds => {
+                Some(link) if link.needs_sync(game.played_ms) => {
                     (PILL_PENDING_BG, PILL_PENDING_BORDER, "Gönderim bekliyor", INK)
                 }
                 Some(_) => (PILL_LINKED_BG, PILL_LINKED_BORDER, "HLTB bağlı", INK),
@@ -1074,7 +1095,7 @@ fn draw_seven_segment_clock(dc: HDC, text: &str, x: i32, y: i32, max_w: i32, h: 
     let colon_w = 10;
     let total_gaps = (bytes.len() as i32 - 1).max(0) * gap;
     let max_digit_w = (h * 2 / 3).clamp(8, 34);
-    let digit_w = ((max_w - colon_count * colon_w - total_gaps) / digit_count).clamp(8, max_digit_w);
+    let digit_w = ((max_w - colon_count * colon_w - total_gaps) / digit_count).clamp(5, max_digit_w);
     let thick = (digit_w / 5).clamp(2, 7);
 
     unsafe {

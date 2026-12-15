@@ -17,13 +17,17 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT,
         GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST},
-    System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Registry::*, SystemInformation::GetLocalTime,
+    System::{Diagnostics::ToolHelp::*, LibraryLoader::GetModuleHandleW, Registry::*,
+        SystemInformation::{GetLocalTime, GetTickCount64},
         WindowsProgramming::QueryUnbiasedInterruptTime, Threading::*},
     Storage::FileSystem::*,
     UI::{
         Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODT_BUTTON, ODT_LISTBOX},
         Controls::Dialogs::*,
-        Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled},
+        Input::{
+            KeyboardAndMouse::{EnableWindow, GetLastInputInfo, IsWindowEnabled, LASTINPUTINFO},
+            XboxController::{XInputGetState, XINPUT_GAMEPAD, XINPUT_STATE},
+        },
         Shell::*,
         WindowsAndMessaging::*,
     },
@@ -71,17 +75,21 @@ const RENAME: usize = 108;
 const LINK_HAR: usize = 109;
 const SET_ICON: usize = 110;
 const RESET_ICON: usize = 111;
+const PAUSE: usize = 112;
+const SUBTRACT_TIME: usize = 113;
+const REFRESH_HLTB: usize = 114;
 const LIST_ID: usize = 200;
 const WINDOW_STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
-const BUTTONS: [(usize, &str); 8] = [
+const BUTTONS: [(usize, &str); 9] = [
     (ADD, "+ Oyun ekle"), (RENAME, "Adı değiştir"), (SET_ICON, "Simge seç…"),
     (LINK, "HLTB bağla"), (SYNC, "Gönder"), (UNLINK, "Bağlantıyı kes"),
-    (SITE, "Siteyi aç"), (RESET_ICON, "Varsayılan kapak"),
+    (SITE, "Siteyi aç"), (RESET_ICON, "Varsayılan kapak"), (PAUSE, "Duraklat"),
 ];
 const BROWSER_PROFILE: &str = "hltb-browser";
 const POLL_MS: u32 = 3_000;
 const CHECKPOINT_MS: u64 = 30_000;
 const RETRY_MS: u64 = 300_000;
+const SEND_DELAY_MS: u64 = 600_000;
 
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 
@@ -95,14 +103,19 @@ struct App {
     window: HWND,
     list: HWND,
     reset_btn: HWND,
+    pause_btn: HWND,
     started: u64,
     saved: u64,
     retry_at: u64,
+    send_after: u64,
+    input_reader: InputReader,
+    input: model::InputActivity,
+    paused: bool,
     dirty: bool,
     sizing: bool,
     activity: String,
     sync: Option<Receiver<Vec<SyncResult>>>,
-    linking: Option<Receiver<Result<PendingLink, String>>>,
+    linking: Option<Receiver<Result<LinkResult, String>>>,
     ui: Option<gfx::UiResources>,
     cover_rx: Option<Receiver<CoverFetchResult>>,
     cover_attempted: HashSet<u64>,
@@ -119,6 +132,11 @@ struct PendingLink {
     link: Link,
     title: String,
     cookie: String,
+}
+
+enum LinkResult {
+    Connect(PendingLink),
+    Refresh { index: usize, seconds: u64 },
 }
 
 struct SyncResult {
@@ -187,6 +205,58 @@ fn awake_ms() -> u64 {
     ticks / 10_000
 }
 
+#[derive(Default)]
+struct InputReader {
+    keyboard_tick: Option<u32>,
+    controllers: [Option<XINPUT_GAMEPAD>; 4],
+    last_input: Option<u64>,
+}
+
+impl InputReader {
+    fn read(&mut self) -> (u64, u64) {
+        let mut controller_input = false;
+        for (index, previous) in self.controllers.iter_mut().enumerate() {
+            let mut state = XINPUT_STATE::default();
+            let connected = unsafe { XInputGetState(index as u32, &mut state) } == ERROR_SUCCESS;
+            let pad = connected.then_some(state.Gamepad);
+            // Packet numbers also change on stick drift, so compare with a dead zone instead.
+            controller_input |= match (pad, previous.as_ref()) {
+                (Some(pad), Some(old)) => gamepad_moved(&pad, old),
+                (Some(_), None) => true,
+                _ => false,
+            };
+            *previous = pad;
+        }
+
+        let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        let keyboard_available = unsafe { GetLastInputInfo(&mut info) } != 0;
+        let now = unsafe { GetTickCount64() };
+        if keyboard_available && self.keyboard_tick != Some(info.dwTime) {
+            self.keyboard_tick = Some(info.dwTime);
+            // LASTINPUTINFO only carries the low 32 bits of the system tick.
+            let idle = u64::from((now as u32).wrapping_sub(info.dwTime));
+            let keyboard_input = now.saturating_sub(idle);
+            self.last_input = Some(self.last_input.map_or(keyboard_input, |last| last.max(keyboard_input)));
+        }
+        if controller_input {
+            self.last_input = Some(now);
+        }
+        let last_input = *self.last_input.get_or_insert(now);
+        (now, last_input)
+    }
+}
+
+fn gamepad_moved(new: &XINPUT_GAMEPAD, old: &XINPUT_GAMEPAD) -> bool {
+    const STICK: i32 = 6000;
+    const TRIGGER: i32 = 40;
+    let stick = |a: i16, b: i16| (i32::from(a) - i32::from(b)).abs() > STICK;
+    let trigger = |a: u8, b: u8| (i32::from(a) - i32::from(b)).abs() > TRIGGER;
+    new.wButtons != old.wButtons
+        || trigger(new.bLeftTrigger, old.bLeftTrigger) || trigger(new.bRightTrigger, old.bRightTrigger)
+        || stick(new.sThumbLX, old.sThumbLX) || stick(new.sThumbLY, old.sThumbLY)
+        || stick(new.sThumbRX, old.sThumbRX) || stick(new.sThumbRY, old.sThumbRY)
+}
+
 fn data_dir() -> io::Result<PathBuf> {
     let dir = std::env::var_os("LOCALAPPDATA").ok_or_else(|| io::Error::other("LOCALAPPDATA bulunamadı."))?;
     let dir = PathBuf::from(dir).join("OyunSaat");
@@ -218,8 +288,10 @@ impl App {
         };
         let now = awake_ms();
         Ok(Self {
-            store, dir, window: null_mut(), list: null_mut(), reset_btn: null_mut(),
-            started: now, saved: now, retry_at: 0, dirty: false, sizing: false,
+            store, dir, window: null_mut(), list: null_mut(), reset_btn: null_mut(), pause_btn: null_mut(),
+            started: now, saved: now, retry_at: 0, send_after: now + SEND_DELAY_MS,
+            input_reader: InputReader::default(), input: model::InputActivity::default(), paused: false,
+            dirty: false, sizing: false,
             activity: "Takip açık".into(), sync: None, linking: None,
             ui: None, cover_rx: None, cover_attempted: HashSet::new(),
         })
@@ -291,29 +363,59 @@ impl App {
         }
     }
 
-    fn hero_game(&self) -> (&'static str, Option<&Game>) {
-        if let Some(selected) = self.selected().and_then(|i| self.store.games.get(i)) {
-            if selected.running {
+    fn any_running(&self) -> bool {
+        self.store.games.iter().any(|game| game.running)
+    }
+
+    fn tracking_status(&self) -> Option<&'static str> {
+        if self.paused {
+            Some("Duraklatıldı")
+        } else if self.input.afk {
+            Some("AFK — süre sayılmıyor")
+        } else {
+            None
+        }
+    }
+
+    fn pause_label(&self) -> &'static str {
+        if self.paused { "Devam" } else { "Duraklat" }
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        if self.paused != paused {
+            self.paused = paused;
+            unsafe {
+                SetWindowTextW(self.pause_btn, wide(self.pause_label()).as_ptr());
+                InvalidateRect(self.pause_btn, null(), 0);
+            }
+        }
+    }
+
+    fn hero_game(&self) -> (&'static str, Option<usize>) {
+        let selected = self.selected();
+        if let Some(selected) = selected {
+            if self.store.games[selected].running {
                 return ("Oynanıyor", Some(selected));
             }
         }
-        if let Some(running) = self.store.games.iter().find(|g| g.running) {
+        if let Some(running) = self.store.games.iter().position(|g| g.running) {
             return ("Oynanıyor", Some(running));
         }
-        if let Some(selected) = self.selected().and_then(|i| self.store.games.get(i)) {
+        if let Some(selected) = selected {
             return ("Seçili oyun", Some(selected));
         }
-        if let Some(played) = self
+        if let Some((played, _)) = self
             .store
             .games
             .iter()
-            .filter(|g| g.played_ms > 0)
-            .max_by_key(|g| g.played_ms)
+            .enumerate()
+            .filter(|(_, g)| g.played_ms > 0)
+            .max_by_key(|(_, g)| g.played_ms)
         {
             return ("Son oynanan", Some(played));
         }
-        if let Some(first) = self.store.games.first() {
-            return ("Seçili oyun", Some(first));
+        if !self.store.games.is_empty() {
+            return ("Seçili oyun", Some(0));
         }
         ("Oyun yok", None)
     }
@@ -335,6 +437,7 @@ impl App {
             }
         }
         unsafe {
+            EnableWindow(self.pause_btn, i32::from(self.any_running()));
             InvalidateRect(self.window, null(), 0);
             if !self.list.is_null() && !self.store.games.is_empty() {
                 InvalidateRect(self.list, null(), 0);
@@ -425,28 +528,68 @@ impl App {
     }
 
     fn sample(&mut self, now: u64) -> bool {
-        if self.store.games.is_empty() {
-            self.started = now;
-            return false;
-        }
-        let snapshot = running_games(&self.store.games);
         // Cap delayed samples, for example if a modal dialog temporarily stalls the UI.
         let elapsed = now.saturating_sub(self.started).min(u64::from(POLL_MS) + 1000);
         self.started = now;
-        let Ok(running) = snapshot else {
-            for game in &mut self.store.games {
-                game.running = false;
-            }
+        let (tick, last_input) = self.input_reader.read();
+        let input = self.input.sample(tick, last_input, if self.paused { 0 } else { elapsed });
+        if self.store.games.is_empty() {
             return false;
-        };
+        }
+        let was_running = self.any_running();
+        let running = running_games(&self.store.games);
         let today = local_day();
         let mut closed = false;
         for (index, game) in self.store.games.iter_mut().enumerate() {
             let before = game.played_ms;
-            closed |= game.observe(running.contains(&index), elapsed, today);
+            if input.new_input {
+                game.unverified_ms = 0;
+            }
+            if input.entered_afk {
+                game.retract_unverified();
+            }
+            if let Ok(running) = &running {
+                closed |= game.observe(running.contains(&index), input.counted_ms, input.unverified_ms, today);
+            }
             self.dirty |= game.played_ms != before;
         }
-        closed
+        if running.is_ok() && !self.any_running() {
+            self.set_paused(false);
+            if was_running {
+                self.send_after = now + SEND_DELAY_MS;
+            }
+        }
+        closed || input.entered_afk
+    }
+
+    fn sync_pending(&self) -> bool {
+        self.store.games.iter().any(|game| {
+            game.hltb.as_ref().is_some_and(|link| link.needs_sync(game.played_ms))
+        })
+    }
+
+    fn sync_wait_ms(&self, now: u64) -> Option<u64> {
+        (now < self.send_after && self.sync.is_none() && self.linking.is_none()
+            && !self.any_running() && self.sync_pending() && network::has_cookie(&self.dir))
+            .then(|| self.send_after - now)
+    }
+
+    fn can_refresh_hltb(&self, game: &Game) -> bool {
+        !game.running && game.hltb.is_some() && self.sync.is_none() && self.linking.is_none()
+    }
+
+    fn apply_hltb_refresh(&mut self, index: usize, seconds: u64) -> Result<(), String> {
+        let game = &mut self.store.games[index];
+        if game.running {
+            return Err("HLTB süresini yenilemek için oyunu kapatıp tekrar dene.".into());
+        }
+        let Some(link) = game.hltb.as_mut() else { return Ok(()); };
+        link.rebase(seconds, game.played_ms);
+        self.dirty = true;
+        self.retry_at = 0;
+        self.activity = format!("HLTB süresi yenilendi. {}", model::format_hms(seconds));
+        self.save_and_report();
+        Ok(())
     }
 
     fn finish_sync(&mut self) {
@@ -469,8 +612,7 @@ impl App {
                         .filter_map(|game| game.hltb.as_mut())
                         .find(|link| link.record_id == entry.record_id && link.user_id == entry.user_id)
                     {
-                        link.confirmed_seconds = entry.seconds;
-                        link.pending_seconds = None;
+                        link.confirm_sync(entry.seconds);
                         self.dirty = true;
                     }
                 }
@@ -485,18 +627,13 @@ impl App {
     }
 
     fn start_sync(&mut self, now: u64, force: bool) {
-        if self.sync.is_some() || self.linking.is_some() || (!force && now < self.retry_at) {
+        if self.sync.is_some() || self.linking.is_some() {
             return;
         }
-        if self.store.games.iter().any(|game| game.running) {
-            if force {
-                self.activity = "Gönderim, açık oyunlar kapandıktan sonra yapılır.".into();
-            }
+        if !force && (now < self.retry_at || now < self.send_after || self.any_running()) {
             return;
         }
-        if !self.store.games.iter().any(|game| game.hltb.as_ref().is_some_and(|link| {
-            link.target(game.played_ms) > link.confirmed_seconds
-        })) {
+        if !self.sync_pending() {
             if force { self.activity = "Gönderilmeyi bekleyen bağlı oyun yok.".into(); }
             return;
         }
@@ -507,18 +644,12 @@ impl App {
         let mut jobs = Vec::new();
         for game in &mut self.store.games {
             let Some(link) = game.hltb.as_mut() else { continue; };
-            let target = link.target(game.played_ms);
-            if target > link.confirmed_seconds && link.pending_seconds.is_none() {
-                link.pending_seconds = Some(target);
-                self.dirty = true;
-            }
-            if let Some(pending) = link.pending_seconds {
+            let previous = link.pending_seconds;
+            if let Some(pending) = link.queue_sync(game.played_ms) {
+                // A saved pending value can already be on the server after an interrupted response.
+                self.dirty |= previous.is_none();
                 jobs.push((link.clone(), pending));
             }
-        }
-        if jobs.is_empty() {
-            if force { self.activity = "Gönderilmeyi bekleyen bağlı oyun yok.".into(); }
-            return;
         }
         if !self.save_and_report() {
             return;
@@ -613,6 +744,8 @@ fn add_game(window: HWND) {
                 hltb: None,
                 custom_icon: None,
                 running: false,
+                session_ms: 0,
+                unverified_ms: 0,
             });
             app.dirty = true;
             app.activity = "Oyun eklendi. Mevcut kısayolundan açabilirsin.".into();
@@ -737,6 +870,46 @@ fn rename_game(window: HWND) {
     });
 }
 
+fn subtract_game_time(window: HWND) {
+    let Some(index) = app(|app| app.selected()).flatten() else { return; };
+    let Some(minutes) = dialog::subtract_minutes(window) else { return; };
+    app(|app| {
+        app.sample(awake_ms());
+        let removed = app.store.games[index].subtract_ms(minutes.saturating_mul(60_000));
+        app.dirty |= removed > 0;
+        app.activity = format!("Oyun süresinden {} çıkarıldı.", model::format_ms(removed));
+        app.save_and_report();
+        app.refresh();
+    });
+}
+
+fn refresh_hltb(window: HWND) {
+    let error = app(|app| -> Result<(), String> {
+        if app.sample(awake_ms()) {
+            app.save_and_report();
+        }
+        let (index, link) = app.selected().and_then(|index| {
+            let game = &app.store.games[index];
+            app.can_refresh_hltb(game).then_some(())?;
+            Some((index, game.hltb.clone()?))
+        }).ok_or("Süreyi yenilemek için kapalı ve HLTB'ye bağlı bir oyun seç. Sürmekte olan işlemin bitmesini bekle.")?;
+        let dir = app.dir.clone();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::Builder::new().name("hltb-refresh".into()).spawn(move || {
+            let result = network::load_cookie(&dir)
+                .and_then(|cookie| network::Session::open(&cookie))
+                .and_then(|session| session.read_progress(&link))
+                .map(|seconds| LinkResult::Refresh { index, seconds });
+            let _ = sender.send(result);
+        }).map_err(|_| "HLTB süre yenileme işlemi başlatılamadı.")?;
+        app.linking = Some(receiver);
+        app.activity = "HLTB süresi okunuyor…".into();
+        app.refresh();
+        Ok(())
+    });
+    if let Some(Err(error)) = error { info(window, &error); }
+}
+
 fn link_game(window: HWND) {
     let Some((index, dir)) = app(|app| {
         app.selected().filter(|_| app.sync.is_none() && app.linking.is_none())
@@ -754,7 +927,7 @@ fn link_game(window: HWND) {
     let worker = std::thread::Builder::new().name("hltb-connect".into()).spawn(move || {
         let result = network::Session::open(&cookie)
             .and_then(|session| session.link(record))
-            .map(|(link, title)| PendingLink { index, link, title, cookie });
+            .map(|(link, title)| LinkResult::Connect(PendingLink { index, link, title, cookie }));
         let _ = sender.send(result);
     });
     if worker.is_err() {
@@ -803,8 +976,8 @@ fn confirm_link(window: HWND, pending: PendingLink) {
     };
     if result != IDYES { return; }
     let error = app(|app| -> Result<(), String> {
-        if app.sync.is_some() {
-            return Err("Gönderim sürüyor. Bitmesini bekle.".into());
+        if app.sync.is_some() || app.linking.is_some() {
+            return Err("HowLongToBeat işlemi sürüyor. Bitmesini bekle.".into());
         }
         if app.store.games.iter().enumerate().any(|(other, game)| {
             other != index && game.hltb.as_ref().is_some_and(|previous| previous.record_id == link.record_id)
@@ -854,7 +1027,7 @@ fn unlink_game(window: HWND) {
         return;
     }
     app(|app| {
-        if app.sync.is_none() {
+        if app.sync.is_none() && app.linking.is_none() {
             app.store.games[index].hltb = None;
             app.dirty = true;
             app.activity = "HowLongToBeat bağlantısı kaldırıldı.".into();
@@ -949,15 +1122,17 @@ fn show(window: HWND) {
 }
 
 fn menu(window: HWND) {
+    let Some((pause_label, has_running)) = app(|app| (app.pause_label(), app.any_running())) else { return; };
     unsafe {
         let popup = CreatePopupMenu();
         if popup.is_null() { return; }
         for (id, text) in [
-            (OPEN, "Oyun Saat'i aç"), (SYNC, "HowLongToBeat'e gönder"),
+            (OPEN, "Oyun Saat'i aç"), (PAUSE, pause_label), (SYNC, "HLTB'ye gönder"),
             (STARTUP, "Windows ile başlatmayı değiştir"),
             (LINK_HAR, "Seçili oyunu HAR dosyasıyla bağla"), (QUIT, "Çıkış")
         ] {
-            AppendMenuW(popup, MF_STRING, id, wide(text).as_ptr());
+            let flags = MF_STRING | if id == PAUSE && !has_running { MF_GRAYED } else { 0 };
+            AppendMenuW(popup, flags, id, wide(text).as_ptr());
         }
         let mut point = POINT { x: 0, y: 0 };
         GetCursorPos(&mut point);
@@ -998,8 +1173,9 @@ fn row_context_menu(window: HWND, lparam: LPARAM) {
             app(|app| app.refresh());
         }
     }
-    let Some((has_custom, has_hltb)) = app(|app| {
-        app.selected().and_then(|i| app.store.games.get(i)).map(|g| (g.custom_icon.is_some(), g.hltb.is_some()))
+    let Some((has_custom, has_hltb, can_refresh)) = app(|app| {
+        app.selected().and_then(|i| app.store.games.get(i))
+            .map(|g| (g.custom_icon.is_some(), g.hltb.is_some(), app.can_refresh_hltb(g)))
     }).flatten() else {
         return;
     };
@@ -1007,10 +1183,13 @@ fn row_context_menu(window: HWND, lparam: LPARAM) {
         let popup = CreatePopupMenu();
         if popup.is_null() { return; }
         AppendMenuW(popup, MF_STRING, RENAME, wide("Adı değiştir…").as_ptr());
+        AppendMenuW(popup, MF_STRING, SUBTRACT_TIME, wide("Süreden çıkar…").as_ptr());
         AppendMenuW(popup, MF_STRING, SET_ICON, wide("Simge seç…").as_ptr());
         AppendMenuW(popup, MF_STRING | if has_custom { 0 } else { MF_GRAYED }, RESET_ICON, wide("Varsayılan kapak").as_ptr());
         AppendMenuW(popup, MF_SEPARATOR, 0, null());
         AppendMenuW(popup, MF_STRING, LINK, wide("HLTB bağla…").as_ptr());
+        AppendMenuW(popup, MF_STRING | if can_refresh { 0 } else { MF_GRAYED },
+            REFRESH_HLTB, wide("HLTB'den süreyi yenile").as_ptr());
         AppendMenuW(popup, MF_STRING | if has_hltb { 0 } else { MF_GRAYED }, UNLINK, wide("HLTB bağlantısını kes").as_ptr());
         AppendMenuW(popup, MF_STRING, SITE, wide("Siteyi aç").as_ptr());
         let id = TrackPopupMenu(popup, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, window, null());
@@ -1028,10 +1207,28 @@ fn command(window: HWND, id: usize) {
         LINK => link_game(window),
         LINK_HAR => link_game_from_har(window),
         RENAME => rename_game(window),
+        SUBTRACT_TIME => subtract_game_time(window),
+        REFRESH_HLTB => refresh_hltb(window),
         SET_ICON => pick_custom_icon(window),
         RESET_ICON => reset_custom_icon(window),
         UNLINK => unlink_game(window),
-        SYNC => { app(|app| { app.start_sync(awake_ms(), true); app.refresh(); }); }
+        PAUSE => {
+            app(|app| {
+                let save_now = app.sample(awake_ms());
+                app.set_paused(app.any_running() && !app.paused);
+                if save_now { app.save_and_report(); }
+                app.refresh();
+            });
+        }
+        SYNC => {
+            app(|app| {
+                let now = awake_ms();
+                if !app.sample(now) || app.save_and_report() {
+                    app.start_sync(now, true);
+                }
+                app.refresh();
+            });
+        }
         STARTUP => toggle_startup(window),
         SITE => unsafe {
             ShellExecuteW(window, wide("open").as_ptr(), wide("https://howlongtobeat.com/").as_ptr(),
@@ -1149,11 +1346,13 @@ fn make_ui(window: HWND) {
         create("BUTTON", label, WS_TABSTOP | BS_OWNERDRAW as u32, id, rect);
     }
     let reset_btn = unsafe { GetDlgItem(window, RESET_ICON as i32) };
+    let pause_btn = unsafe { GetDlgItem(window, PAUSE as i32) };
 
     app(|app| {
         app.window = window;
         app.list = list;
         app.reset_btn = reset_btn;
+        app.pause_btn = pause_btn;
         app.sync_list_count();
     });
 }
@@ -1243,13 +1442,16 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                 let ch = (rc.bottom - rc.top).max(1);
                 let painted = try_app(|app| {
                     app.ensure_ui();
-                    let any_running = app.store.games.iter().any(|g| g.running);
+                    let any_running = app.any_running();
                     let (eyebrow, hero) = app.hero_game();
-                    let hero_name = hero.map(|g| g.name().to_owned()).unwrap_or_else(|| "Henüz oyun seçilmedi".into());
-                    let hero_time = model::format_ms(hero.map_or(0, |g| g.played_ms));
-                    let activity = app.activity.clone();
+                    let hero = hero.map(|index| &app.store.games[index]);
+                    let tracking_status = app.tracking_status();
+                    let activity = app.sync_wait_ms(awake_ms()).map(|ms| {
+                        format!("HLTB'ye {} dk sonra gönderilecek", ms.div_ceil(60_000))
+                    });
                     if let Some(ui) = &mut app.ui {
-                        ui.paint_window(hdc, cw, ch, eyebrow, &hero_name, &hero_time, any_running, &app.store.games, local_day(), &activity);
+                        ui.paint_window(hdc, cw, ch, eyebrow, hero, any_running, tracking_status,
+                            &app.store.games, local_day(), activity.as_deref().unwrap_or(&app.activity));
                     }
                 });
                 if painted.is_err() {
@@ -1315,16 +1517,25 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             let available = unsafe { IsWindowEnabled(window) } != 0;
             let linked = app(|app| {
                 let now = awake_ms();
-                let closed = app.sample(now);
+                let save_now = app.sample(now);
                 app.finish_sync();
                 app.finish_cover_fetch();
-                if closed || now.saturating_sub(app.saved) >= CHECKPOINT_MS {
+                if save_now || now.saturating_sub(app.saved) >= CHECKPOINT_MS {
                     app.save_and_report();
                 }
                 let linked = match app.linking.as_ref().filter(|_| available).map(Receiver::try_recv) {
-                    Some(Ok(result)) => {
+                    Some(Ok(Ok(LinkResult::Refresh { index, seconds }))) => {
                         app.linking = None;
-                        Some(result)
+                        app.apply_hltb_refresh(index, seconds).err().map(Err)
+                    }
+                    Some(Ok(Ok(LinkResult::Connect(link)))) => {
+                        app.linking = None;
+                        app.activity = "Takip açık".into();
+                        Some(Ok(link))
+                    }
+                    Some(Ok(Err(error))) => {
+                        app.linking = None;
+                        Some(Err(error))
                     }
                     Some(Err(mpsc::TryRecvError::Disconnected)) => {
                         app.linking = None;
@@ -1332,9 +1543,9 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                     }
                     _ => None,
                 };
-                if linked.is_some() {
-                    app.activity = "Takip açık".into();
-                } else if available {
+                if let Some(Err(error)) = &linked {
+                    app.activity = error.clone();
+                } else if linked.is_none() && available {
                     app.start_sync(now, false);
                 }
                 if visible { app.refresh(); }

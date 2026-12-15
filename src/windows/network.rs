@@ -77,6 +77,14 @@ impl Session {
         Ok(hltb::read_edit_page(html, link)?)
     }
 
+    pub fn read_progress(&self, link: &Link) -> Result<u64, String> {
+        if self.profile()? != link.user_id {
+            return Err("HowLongToBeat hesabı eşleşmiyor.".into());
+        }
+        let path = format!("/submit/edit/{}", link.record_id);
+        hltb::progress(&self.edit_page(&path, link)?).ok_or_else(|| "Profildeki süre okunamadı.".into())
+    }
+
     pub fn update(&self, link: &Link, seconds: u64) -> Result<(), String> {
         let path = format!("/submit/edit/{}", link.record_id);
         let live = self.edit_page(&path, link)?;
@@ -85,7 +93,7 @@ impl Session {
             return Ok(());
         }
         if current != link.confirmed_seconds {
-            return Err("Profildeki süre değişmiş. HLTB bağlantısını kaldırıp yeniden kur.".into());
+            return Err("Profildeki süre değişmiş. Oyun menüsünden “HLTB'den süreyi yenile”yi seç.".into());
         }
         let body = hltb::request_body(live, seconds);
         let bytes = serde_json::to_vec(&body).map_err(|_| "HowLongToBeat isteği hazırlanamadı.")?;

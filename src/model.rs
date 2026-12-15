@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 pub const MAX_CUSTOM_ICON_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_CUSTOM_ICON_DIM: u32 = 8192;
+pub const AFK_MS: u64 = 300_000;
 
 #[derive(Default, Deserialize, Serialize)]
 pub struct Store {
@@ -46,6 +47,10 @@ pub struct Game {
     pub custom_icon: Option<String>,
     #[serde(skip)]
     pub running: bool,
+    #[serde(skip)]
+    pub session_ms: u64,
+    #[serde(skip)]
+    pub unverified_ms: u64,
 }
 
 impl Game {
@@ -57,17 +62,71 @@ impl Game {
         self.display_name.as_deref().unwrap_or_else(|| self.file_name())
     }
 
-    pub fn observe(&mut self, running: bool, awake_ms: u64, today: LocalDay) -> bool {
-        if self.running && running && awake_ms > 0 {
-            self.played_ms = self.played_ms.saturating_add(awake_ms);
+    pub fn observe(&mut self, running: bool, counted_ms: u64, unverified_ms: u64, today: LocalDay) -> bool {
+        if running && !self.running {
+            self.session_ms = 0;
+        }
+        if self.running && running && counted_ms > 0 {
+            let counted_ms = counted_ms.min(u64::MAX - self.played_ms);
+            self.played_ms += counted_ms;
+            self.session_ms = self.session_ms.saturating_add(counted_ms);
+            self.unverified_ms = self.unverified_ms.saturating_add(unverified_ms.min(counted_ms));
             let key = today.key();
             prune_daily(&mut self.daily, today);
             let ms = self.daily.entry(key).or_default();
-            *ms = ms.saturating_add(awake_ms);
+            *ms = ms.saturating_add(counted_ms);
         }
         let closed = self.running && !running;
         self.running = running;
         closed
+    }
+
+    pub fn subtract_ms(&mut self, ms: u64) -> u64 {
+        let removed = ms.min(self.played_ms);
+        self.played_ms -= removed;
+        self.session_ms = self.session_ms.saturating_sub(removed);
+        self.unverified_ms = self.unverified_ms.saturating_sub(removed);
+        let mut remaining = removed;
+        while remaining > 0 {
+            let Some(mut day) = self.daily.last_entry() else { break; };
+            if *day.get() > remaining {
+                *day.get_mut() -= remaining;
+                break;
+            }
+            remaining -= day.remove();
+        }
+        removed
+    }
+
+    pub fn retract_unverified(&mut self) -> u64 {
+        let ms = std::mem::take(&mut self.unverified_ms);
+        self.subtract_ms(ms.min(AFK_MS))
+    }
+}
+
+#[derive(Default)]
+pub struct InputActivity {
+    last_input: Option<u64>,
+    pub afk: bool,
+}
+
+pub struct InputSample {
+    pub new_input: bool,
+    pub entered_afk: bool,
+    pub counted_ms: u64,
+    pub unverified_ms: u64,
+}
+
+impl InputActivity {
+    pub fn sample(&mut self, now: u64, last_input: u64, elapsed: u64) -> InputSample {
+        let new_input = self.last_input.is_none_or(|previous| last_input > previous);
+        self.last_input = Some(last_input);
+        let idle = now.saturating_sub(last_input);
+        let afk = idle >= AFK_MS;
+        let counted_ms = if afk { 0 } else if self.afk { elapsed.min(idle) } else { elapsed };
+        let entered_afk = afk && !self.afk;
+        self.afk = afk;
+        InputSample { new_input, entered_afk, counted_ms, unverified_ms: counted_ms.min(idle) }
     }
 }
 
@@ -87,8 +146,34 @@ pub struct Link {
 
 impl Link {
     pub fn target(&self, played_ms: u64) -> u64 {
-        self.base_seconds
-            .saturating_add(played_ms.saturating_sub(self.local_at_link_ms) / 1000)
+        if played_ms >= self.local_at_link_ms {
+            self.base_seconds.saturating_add((played_ms - self.local_at_link_ms) / 1000)
+        } else {
+            self.base_seconds.saturating_sub((self.local_at_link_ms - played_ms) / 1000)
+        }
+    }
+
+    pub fn needs_sync(&self, played_ms: u64) -> bool {
+        self.pending_seconds.is_some() || self.target(played_ms) != self.confirmed_seconds
+    }
+
+    pub fn queue_sync(&mut self, played_ms: u64) -> Option<u64> {
+        let target = self.target(played_ms);
+        if self.pending_seconds.is_none() && target != self.confirmed_seconds {
+            self.pending_seconds = Some(target);
+        }
+        self.pending_seconds
+    }
+
+    pub fn confirm_sync(&mut self, seconds: u64) {
+        self.confirmed_seconds = seconds;
+        self.pending_seconds = None;
+    }
+
+    pub fn rebase(&mut self, seconds: u64, played_ms: u64) {
+        self.base_seconds = seconds;
+        self.local_at_link_ms = played_ms;
+        self.confirm_sync(seconds);
     }
 }
 
@@ -273,17 +358,19 @@ mod tests {
             hltb: None,
             custom_icon: None,
             running: false,
+            session_ms: 0,
+            unverified_ms: 0,
         };
         assert_eq!(game.name(), "game.exe");
         game.display_name = Some("Kayıt adı".into());
         assert_eq!(game.name(), "Kayıt adı");
         assert_eq!(game.file_name(), "game.exe");
         let today = LocalDay::from_ymd(2024, 3, 1);
-        assert!(!game.observe(true, 3000, today));
-        assert!(!game.observe(true, 3000, today));
-        assert!(!game.observe(true, 0, today));
-        assert!(game.observe(false, 3000, today));
-        assert!(!game.observe(false, 3000, today));
+        assert!(!game.observe(true, 3000, 3000, today));
+        assert!(!game.observe(true, 3000, 3000, today));
+        assert!(!game.observe(true, 0, 0, today));
+        assert!(game.observe(false, 3000, 3000, today));
+        assert!(!game.observe(false, 3000, 3000, today));
         assert_eq!(game.played_ms, 3000);
         assert_eq!(game.daily, BTreeMap::from([(today.key(), 3000)]));
     }
@@ -294,6 +381,8 @@ mod tests {
             serde_json::from_str(r#"{"games":[{"exe":"game.exe","played_ms":12000}]}"#).unwrap();
         assert_eq!(store.games[0].played_ms, 12000);
         assert!(!store.games[0].running);
+        assert_eq!(store.games[0].session_ms, 0);
+        assert_eq!(store.games[0].unverified_ms, 0);
         assert!(store.games[0].custom_icon.is_none());
     }
 
@@ -321,14 +410,98 @@ mod tests {
         let today = LocalDay::from_ymd(2024, 1, 1);
         let days = last_7_days(today);
         for game in &mut store.games {
-            game.observe(true, 1000, days[5]);
-            game.observe(true, 2000, days[5]);
-            game.observe(true, 3000, today);
+            game.observe(true, 1000, 0, days[5]);
+            game.observe(true, 2000, 0, days[5]);
+            game.observe(true, 3000, 0, today);
         }
         let saved = serde_json::to_vec(&store).unwrap();
         let loaded: Store = serde_json::from_slice(&saved).unwrap();
         assert_eq!(loaded.games[0].played_ms, 14000);
         assert_eq!(weekly_totals(&loaded.games, &days), [0, 0, 0, 0, 0, 4000, 6000]);
+    }
+
+    #[test]
+    fn session_survives_close_and_resets_when_reopened() {
+        let mut game: Game = serde_json::from_str(r#"{"exe":"game.exe","played_ms":5000}"#).unwrap();
+        let today = LocalDay::from_ymd(2024, 3, 1);
+        game.observe(true, 3000, 3000, today);
+        game.observe(true, 3000, 3000, today);
+        game.observe(true, 0, 0, today);
+        game.observe(false, 3000, 3000, today);
+        assert_eq!(game.session_ms, 3000);
+        assert_eq!(game.played_ms, 8000);
+        let restored: Game = serde_json::from_slice(&serde_json::to_vec(&game).unwrap()).unwrap();
+        assert_eq!(restored.session_ms, 0);
+        assert_eq!(restored.unverified_ms, 0);
+        game.observe(true, 3000, 0, today);
+        assert_eq!(game.session_ms, 0);
+        game.observe(true, 2000, 0, today);
+        assert_eq!(game.session_ms, 2000);
+        assert_eq!(game.played_ms, 10_000);
+    }
+
+    #[test]
+    fn subtracts_from_newest_days_and_clamps_to_the_total() {
+        let mut game: Game = serde_json::from_str(r#"{"exe":"game.exe","played_ms":20000}"#).unwrap();
+        let today = LocalDay::from_ymd(2024, 3, 1);
+        let yesterday = LocalDay::from_ymd(2024, 2, 29);
+        game.observe(true, 0, 0, yesterday);
+        game.observe(true, 3000, 0, yesterday);
+        game.observe(true, 2000, 1000, today);
+        assert_eq!(game.subtract_ms(3500), 3500);
+        assert_eq!(game.played_ms, 21_500);
+        assert_eq!(game.session_ms, 1500);
+        assert_eq!(game.unverified_ms, 0);
+        assert_eq!(game.daily, BTreeMap::from([(yesterday.key(), 1500)]));
+        assert_eq!(game.subtract_ms(u64::MAX), 21_500);
+        assert_eq!((game.played_ms, game.session_ms), (0, 0));
+        assert!(game.daily.is_empty());
+    }
+
+    #[test]
+    fn afk_rolls_back_idle_time_across_midnight_and_resumes_on_input() {
+        let mut game: Game = serde_json::from_str(r#"{"exe":"game.exe","played_ms":1000}"#).unwrap();
+        let today = LocalDay::from_ymd(2024, 3, 1);
+        let yesterday = LocalDay::from_ymd(2024, 2, 29);
+        let mut activity = InputActivity::default();
+        game.observe(true, 0, 0, yesterday);
+        let input = activity.sample(3000, 2500, 3000);
+        assert!(input.new_input);
+        game.observe(true, input.counted_ms, input.unverified_ms, yesterday);
+        let input = activity.sample(6000, 2500, 3000);
+        game.observe(true, input.counted_ms, input.unverified_ms, today);
+        assert_eq!(game.unverified_ms, 3500);
+
+        let boundary = 2500 + AFK_MS;
+        assert!(!activity.sample(boundary - 1, 2500, 0).entered_afk);
+        let input = activity.sample(boundary, 2500, 3000);
+        assert!(input.entered_afk);
+        assert_eq!(input.counted_ms, 0);
+        assert_eq!(game.retract_unverified(), 3500);
+        assert_eq!((game.played_ms, game.session_ms), (3500, 2500));
+        assert_eq!(game.daily, BTreeMap::from([(yesterday.key(), 2500)]));
+        assert_eq!(game.retract_unverified(), 0);
+        let input = activity.sample(boundary + 3000, 2500, 3000);
+        assert_eq!(input.counted_ms, 0);
+        assert!(!input.entered_afk);
+
+        let input = activity.sample(boundary + 6000, boundary + 5000, 3000);
+        assert!(input.new_input);
+        assert!(!activity.afk);
+        game.observe(true, input.counted_ms, input.unverified_ms, today);
+        assert_eq!(game.played_ms, 4500);
+        assert_eq!(game.daily[&today.key()], 1000);
+    }
+
+    #[test]
+    fn afk_retraction_is_capped_at_five_minutes() {
+        let mut game: Game = serde_json::from_str(r#"{"exe":"game.exe","played_ms":1000}"#).unwrap();
+        let today = LocalDay::from_ymd(2024, 3, 1);
+        game.observe(true, 0, 0, today);
+        game.observe(true, AFK_MS + 1000, AFK_MS + 1000, today);
+        assert_eq!(game.retract_unverified(), AFK_MS);
+        assert_eq!((game.played_ms, game.session_ms, game.unverified_ms), (2000, 1000, 0));
+        assert_eq!(game.daily[&today.key()], 1000);
     }
 
     #[test]

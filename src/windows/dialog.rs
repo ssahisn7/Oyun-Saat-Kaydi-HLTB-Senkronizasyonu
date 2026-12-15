@@ -108,12 +108,29 @@ pub unsafe extern "system" fn procedure(window: HWND, msg: u32, w: WPARAM, l: LP
 }
 
 pub fn rename(parent: HWND, current: &str) -> Option<Option<String>> {
-    let window = create(parent, "OyunSaat.Rename", "Oyun adını değiştir", 400, 155, Some(procedure), false);
+    text_entry(parent, "Oyun adını değiştir", "Görünen ad (boş bırakırsan dosya adı kullanılır)",
+        current, "Kaydet", |value| Ok((!value.is_empty()).then(|| value.to_owned())))
+}
+
+pub fn subtract_minutes(parent: HWND) -> Option<u64> {
+    text_entry(parent, "Süreden çıkar", "Çıkarılacak süreyi dakika olarak gir.", "", "Çıkar", |value| {
+        if value.bytes().all(|byte| byte.is_ascii_digit()) && value.bytes().any(|byte| byte != b'0') {
+            Ok(value.trim_start_matches('0').parse().unwrap_or(u64::MAX))
+        } else {
+            Err("Dakika için sıfırdan büyük bir tam sayı gir.")
+        }
+    })
+}
+
+fn text_entry<T>(parent: HWND, title: &str, prompt: &str, current: &str, action: &str,
+    parse: impl Fn(&str) -> Result<T, &'static str>) -> Option<T>
+{
+    let window = create(parent, "OyunSaat.TextEntry", title, 400, 155, Some(procedure), false);
     if window.is_null() { return None; }
-    control(window, "STATIC", "Görünen ad (boş bırakırsan dosya adı kullanılır)", 0, 0, [14, 12, 360, 22]);
+    let label = control(window, "STATIC", prompt, 0, 0, [14, 12, 360, 22]);
     let edit = control(window, "EDIT", current,
         WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32, 20, [14, 36, 355, 26]);
-    control(window, "BUTTON", "Kaydet", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK as usize, [201, 75, 80, 26]);
+    control(window, "BUTTON", action, WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK as usize, [201, 75, 80, 26]);
     control(window, "BUTTON", "İptal", WS_TABSTOP, IDCANCEL as usize, [289, 75, 80, 26]);
     unsafe { SendMessageW(edit, EM_SETLIMITTEXT, 120, 0); }
     let modal = Modal::open(parent, window);
@@ -123,8 +140,15 @@ pub fn rename(parent: HWND, current: &str) -> Option<Option<String>> {
             let mut value = [0_u16; 121];
             let length = unsafe { GetWindowTextW(edit, value.as_mut_ptr(), value.len() as i32) };
             let value = String::from_utf16_lossy(&value[..length as usize]);
-            let value = value.trim();
-            return Some((!value.is_empty()).then(|| value.to_owned()));
+            match parse(value.trim()) {
+                Ok(value) => return Some(value),
+                Err(error) => unsafe {
+                    SetWindowTextW(label, wide(error).as_ptr());
+                    SetFocus(edit);
+                    SendMessageW(edit, EM_SETSEL, 0, -1);
+                },
+            }
+            continue;
         }
         modal.dispatch(&mut message);
     }

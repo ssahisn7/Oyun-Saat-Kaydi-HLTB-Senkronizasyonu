@@ -334,6 +334,44 @@ mod tests {
     }
 
     #[test]
+    fn sends_corrected_target_after_confirming_the_pending_value() {
+        let (mut link, _) = read_exchange(&fixture(), 500_000).unwrap();
+        let initial = link.confirmed_seconds;
+        let pending = link.queue_sync(620_000).unwrap();
+        assert_eq!(pending, initial + 120);
+        assert!(link.needs_sync(500_000));
+        assert_eq!(link.queue_sync(500_000), Some(pending));
+        link.confirm_sync(pending);
+
+        let corrected = link.queue_sync(440_000).unwrap();
+        assert_eq!(corrected, initial - 60);
+        let har = fixture();
+        let page = har["log"]["entries"][0]["response"]["content"]["text"].as_str().unwrap();
+        let body = request_body(read_edit_page(page, &link).unwrap(), corrected);
+        assert_eq!(progress(&body), Some(corrected));
+        link.confirm_sync(corrected);
+        assert!(!link.needs_sync(440_000));
+    }
+
+    #[test]
+    fn live_progress_rebases_local_target_and_clears_pending() {
+        let (mut link, _) = read_exchange(&fixture(), 5000).unwrap();
+        assert!(link.queue_sync(10_000).is_some());
+        let live = html(json!({
+            "submissionId": 17, "gameId": 22, "userId": 3, "adminId": null,
+            "general": {"progress": {"hours": 13, "minutes": 1, "seconds": 2}}
+        }));
+        let seconds = progress(&read_edit_page(&live, &link).unwrap()).unwrap();
+        assert_eq!(seconds, 46_862);
+        link.rebase(seconds, 10_000);
+        assert_eq!(link.confirmed_seconds, seconds);
+        assert_eq!(link.target(10_000), seconds);
+        assert_eq!(link.pending_seconds, None);
+        assert!(!link.needs_sync(10_000));
+        assert_eq!(link.target(12_000), seconds + 2);
+    }
+
+    #[test]
     fn edit_page_rejects_a_different_account() {
         let (link, _) = read_exchange(&fixture(), 0).unwrap();
         let fixture = fixture();
