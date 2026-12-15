@@ -618,7 +618,7 @@ impl UiResources {
             }
             draw_notched_hero_frame(dc, hero.x, hero.y, hero.w, hero.h);
             let panel = layout.text;
-            alpha_fill(dc, panel.x, panel.y, panel.w, panel.h, NAVY, 150);
+            alpha_fill_round(dc, panel.x, panel.y, panel.w, panel.h, NAVY, 150, PANEL_RADIUS);
             label(layout.eyebrow, self.font_eyebrow, if counting { MINT } else { PEACH },
                 tracking_status.unwrap_or(eyebrow));
             let font = if layout.name.h < 30 { self.font_row_name } else { self.font_hero_name };
@@ -662,8 +662,8 @@ impl UiResources {
     fn draw_stats(&self, dc: HDC, layout: &Layout, games: &[Game], today: model::LocalDay) {
         let Some(chart) = layout.weekly else { return };
         let left = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-        alpha_fill(dc, chart.x, chart.y, chart.w, chart.h, SURFACE, 200);
-        draw_rect_border_thick(dc, chart.x, chart.y, chart.w, chart.h, NAVY, 2);
+        alpha_fill_round(dc, chart.x, chart.y, chart.w, chart.h, SURFACE, 200, PANEL_RADIUS);
+        draw_round_rect(dc, chart.x, chart.y, chart.w, chart.h, PANEL_RADIUS, 2, NAVY, None);
         let y = chart.y;
         let days = model::last_7_days(today);
         let totals = model::weekly_totals(games, &days);
@@ -680,11 +680,10 @@ impl UiResources {
             let height = if ms == 0 { 3 } else { (u128::from(ms) * 26 / u128::from(peak)).max(5) as i32 };
             let bottom = y + 50;
             let color = if i == 6 { ORANGE } else { MINT };
-            unsafe { fill_solid(dc, center - 9, bottom - height, 18, height, color); }
+            let radius = (height / 2).min(BAR_RADIUS);
+            draw_round_rect(dc, center - 9, bottom - height, 18, height, radius, 1, NAVY, Some(color));
             if self.week_day == Some(i) {
-                draw_rect_border_thick(dc, center - 11, bottom - height - 2, 22, height + 4, INK, 2);
-            } else {
-                draw_rect_border(dc, center - 9, bottom - height, 18, height, NAVY);
+                draw_round_rect(dc, center - 11, bottom - height - 2, 22, height + 4, radius + 2, 2, INK, None);
             }
             draw_text_rect(dc, self.font_status, INK, days[i].weekday(), center - 14,
                 bottom + 1, center + 14, chart.bottom() - 3, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
@@ -949,6 +948,44 @@ fn load_cover_asset(dir: &Path, game: &Game) -> CoverAsset {
 }
 
 /// Fill a rectangle with `color` at constant opacity `alpha` (0–255) over what is already drawn.
+const PANEL_RADIUS: i32 = 10;
+const BAR_RADIUS: i32 = 5;
+
+/// `alpha_fill` with rounded corners: corner rows are filled one line at a time,
+/// inset along a circle of radius `r`.
+fn alpha_fill_round(dc: HDC, x: i32, y: i32, w: i32, h: i32, color: u32, alpha: u8, r: i32) {
+    let r = r.min(w / 2).min(h / 2).max(0);
+    if r == 0 {
+        alpha_fill(dc, x, y, w, h, color, alpha);
+        return;
+    }
+    for row in 0..r {
+        let dy = f64::from(r - row) - 0.5;
+        let inset = (f64::from(r) - (f64::from(r * r) - dy * dy).max(0.0).sqrt()).round() as i32;
+        alpha_fill(dc, x + inset, y + row, w - 2 * inset, 1, color, alpha);
+        alpha_fill(dc, x + inset, y + h - 1 - row, w - 2 * inset, 1, color, alpha);
+    }
+    alpha_fill(dc, x, y + r, w, h - 2 * r, color, alpha);
+}
+
+/// Rounded rectangle outline `t` px thick, filled with `fill` when given.
+fn draw_round_rect(dc: HDC, x: i32, y: i32, w: i32, h: i32, r: i32, t: i32, color: u32, fill: Option<u32>) {
+    unsafe {
+        let pen = CreatePen(PS_INSIDEFRAME, t, color);
+        let brush = match fill {
+            Some(fill) => CreateSolidBrush(fill),
+            None => GetStockObject(NULL_BRUSH) as HBRUSH,
+        };
+        let old_pen = SelectObject(dc, pen);
+        let old_brush = SelectObject(dc, brush);
+        RoundRect(dc, x, y, x + w, y + h, 2 * r, 2 * r);
+        SelectObject(dc, old_pen);
+        SelectObject(dc, old_brush);
+        DeleteObject(pen);
+        if fill.is_some() { DeleteObject(brush); }
+    }
+}
+
 fn alpha_fill(dc: HDC, x: i32, y: i32, w: i32, h: i32, color: u32, alpha: u8) {
     unsafe {
         let mem = CreateCompatibleDC(dc);

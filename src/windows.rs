@@ -551,7 +551,8 @@ impl App {
         let running = running_games(&self.store.games);
         let today = local_day();
         let mut closed = false;
-        let hidden = self.window.is_null() || unsafe { IsWindowVisible(self.window) } == 0;
+        // Notify unless the user is looking at Oyun Saat itself.
+        let hidden = self.window.is_null() || unsafe { GetForegroundWindow() } != self.window;
         for (index, game) in self.store.games.iter_mut().enumerate() {
             let before = game.played_ms;
             let was_running = game.running;
@@ -566,6 +567,11 @@ impl App {
             }
             if hidden && !was_running && game.running {
                 self.notices.push(("Kayıt başladı".into(), format!("{} açıldı, süre kaydediliyor.", game.name())));
+            }
+            if hidden && was_running && !game.running {
+                let hltb = if game.hltb.is_some() { "\nHLTB'ye 10 dakika sonra gönderilecek." } else { "" };
+                self.notices.push(("Oyun kapandı, süre kaydedildi".into(), format!("{}: bu oturum {}, toplam {}.{hltb}",
+                    game.name(), model::format_ms(game.session_ms), model::format_hours_minutes(game.played_ms))));
             }
             self.dirty |= game.played_ms != before;
         }
