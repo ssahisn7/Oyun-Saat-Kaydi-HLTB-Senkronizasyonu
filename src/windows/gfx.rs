@@ -587,7 +587,7 @@ impl UiResources {
             };
             draw_pixel_stopwatch(dc, layout.header.x, layout.header.y + 10);
             label(layout.title, self.font_title, INK, "Oyun Saat");
-            label(layout.version, self.font_ver, MUTED, concat!("v", env!("CARGO_PKG_VERSION")));
+            label(layout.version, self.font_ver, MUTED, concat!("v", env!("APP_VERSION")));
             let mut badge = layout.badge;
             let counting = any_running && tracking_status.is_none();
             draw_dot(dc, badge.x, badge.y + 7, 10, if tracking_status.is_some() { ORANGE } else { DOT_GREEN }, INK);
@@ -657,19 +657,10 @@ impl UiResources {
     }
 
     fn draw_stats(&self, dc: HDC, layout: &Layout, games: &[Game], today: model::LocalDay) {
-        let Some(card) = layout.total else { return };
-        let left = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-        for r in [layout.total, layout.weekly].into_iter().flatten() {
-            alpha_fill(dc, r.x, r.y, r.w, r.h, SURFACE, 200);
-            draw_rect_border_thick(dc, r.x, r.y, r.w, r.h, NAVY, 2);
-        }
-        let total = games.iter().map(|g| g.played_ms).fold(0, u64::saturating_add);
-        draw_text_rect(dc, self.font_eyebrow, MUTED, "Toplam", card.x + 10, card.y + 5,
-            card.right() - 6, card.y + 23, left);
-        draw_text_rect(dc, self.font_row_name, INK, &model::format_hours_minutes(total),
-            card.x + 10, card.y + 23, card.right() - 6, card.bottom() - 5, left);
-
         let Some(chart) = layout.weekly else { return };
+        let left = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+        alpha_fill(dc, chart.x, chart.y, chart.w, chart.h, SURFACE, 200);
+        draw_rect_border_thick(dc, chart.x, chart.y, chart.w, chart.h, NAVY, 2);
         let y = chart.y;
         let days = model::last_7_days(today);
         let totals = model::weekly_totals(games, &days);

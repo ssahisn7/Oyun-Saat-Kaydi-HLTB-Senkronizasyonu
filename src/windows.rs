@@ -33,23 +33,24 @@ use windows_sys::Win32::{
     },
 };
 
-const TITLE: &str = concat!("Oyun Saat ", env!("CARGO_PKG_VERSION"));
+const TITLE: &str = concat!("Oyun Saat ", env!("APP_VERSION"));
 const CLASS: &str = "OyunSaat.Main";
 const TRAY: u32 = WM_APP + 1;
 const WM_APP_COVER_READY: u32 = WM_APP + 2;
 const INSTANCE_VERSION: u32 = WM_APP + 40;
-/// Answer to INSTANCE_VERSION, derived from the Cargo version (0.3.4 → 3004) so every
-/// release outranks older ones without a manual bump. Releases up to 0.3.3 answered 4–6.
-const INSTANCE_GENERATION: usize = version_number(env!("CARGO_PKG_VERSION"));
+/// Answer to INSTANCE_VERSION, derived from the app version (0.3.7.1 → 30071) so every
+/// release outranks older ones without a manual bump. Releases up to 0.3.3 answered 4–6,
+/// 0.3.4–0.3.7 answered 3004–3007; every new number is larger than those.
+const INSTANCE_GENERATION: usize = version_number(env!("APP_VERSION"));
 
 const fn version_number(version: &str) -> usize {
     let bytes = version.as_bytes();
-    let (mut parts, mut current, mut index) = ([0_usize; 3], 0, 0);
+    let (mut parts, mut current, mut index) = ([0_usize; 4], 0, 0);
     while index < bytes.len() {
         let byte = bytes[index];
         if byte == b'.' {
             current += 1;
-            if current == 3 { break; }
+            if current == 4 { break; }
         } else if byte.is_ascii_digit() {
             parts[current] = parts[current] * 10 + (byte - b'0') as usize;
         } else {
@@ -57,12 +58,12 @@ const fn version_number(version: &str) -> usize {
         }
         index += 1;
     }
-    parts[0] * 1_000_000 + parts[1] * 1_000 + parts[2]
+    parts[0] * 10_000_000 + parts[1] * 10_000 + parts[2] * 10 + parts[3]
 }
 
-// Checked at compile time: new versions must outrank the old hand-set generations (≤ 6).
-const _: () = assert!(version_number("0.3.4") == 3_004 && version_number("1.12.0") == 1_012_000
-    && INSTANCE_GENERATION > 6);
+// Checked at compile time: new versions must outrank every released generation (≤ 3007).
+const _: () = assert!(version_number("0.3.7") == 30_070 && version_number("0.3.7.1") == 30_071
+    && version_number("1.12.0") == 10_120_000 && INSTANCE_GENERATION > 3_007);
 const OPEN: usize = 100;
 pub(super) const ADD: usize = 101;
 const LINK: usize = 102;

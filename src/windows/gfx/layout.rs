@@ -34,17 +34,14 @@ pub struct Layout {
     pub clock: Rect,
     pub hero_total: Rect,
     pub hero_hltb: Rect,
-    pub total: Option<Rect>,
     pub weekly: Option<Rect>,
     pub list: Rect,
     pub buttons: [Rect; 9],
     pub status: Rect,
 }
 
-pub const TOTAL_W: i32 = 150;
 pub const WEEK_W: i32 = 206;
 pub const WEEK_H: i32 = 70;
-const STAT_MIN_H: i32 = 52;
 
 impl Layout {
     pub fn new(w: i32, h: i32) -> Self {
@@ -103,15 +100,11 @@ impl Layout {
 
         let bottom = hero.bottom() - 14;
         let room = bottom - text.bottom() - 8;
-        let total = (room >= STAT_MIN_H).then(|| {
-            let height = room.min(WEEK_H);
-            Rect::new(28, bottom - height, TOTAL_W, height)
-        });
-        let weekly = (room >= WEEK_H && hero.w >= 28 + TOTAL_W + 12 + WEEK_W)
+        let weekly = (room >= WEEK_H && hero.w >= 28 + WEEK_W)
             .then(|| Rect::new(hero.right() - 14 - WEEK_W, bottom - WEEK_H, WEEK_W, WEEK_H));
 
         Self { header, title, version, badge, hero, text, eyebrow, name, clock_label, clock, hero_total, hero_hltb,
-            total, weekly, list, buttons, status }
+            weekly, list, buttons, status }
     }
 }
 
@@ -137,12 +130,10 @@ mod tests {
         check(Rect::new(0, 0, w, h), &outer);
         check(l.header, &[l.title, l.version, l.badge]);
         let mut panels = vec![l.text];
-        panels.extend(l.total);
         panels.extend(l.weekly);
         check(l.hero, &panels);
         check(l.text, &[l.eyebrow, l.name, l.clock_label, l.clock, l.hero_total, l.hero_hltb]);
         assert!(l.list.h >= ROW_H * 2);
-        assert!(l.weekly.is_none() || l.total.is_some());
         l
     }
 
@@ -176,16 +167,12 @@ mod tests {
     }
 
     #[test]
-    fn stats_collapse_in_order() {
-        let cards = |w, h| {
-            let l = verify(w, h);
-            (l.total.is_some(), l.weekly.is_some())
-        };
-        assert_eq!(cards(760, 650), (true, true));
-        assert_eq!(cards(760, 500), (true, true));
-        assert_eq!(cards(760, 480), (true, false));
-        assert_eq!(cards(760, 460), (false, false));
-        assert_eq!(cards(480, 800), (true, true));
-        assert_eq!(cards(400, 800), (true, false));
+    fn weekly_card_needs_room() {
+        let weekly = |w, h| verify(w, h).weekly.is_some();
+        assert!(weekly(760, 650));
+        assert!(weekly(760, 500));
+        assert!(!weekly(760, 480));
+        assert!(weekly(480, 800));
+        assert!(!weekly(400, 800));
     }
 }
