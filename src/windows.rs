@@ -114,6 +114,11 @@ struct App {
     input: model::InputActivity,
     paused: bool,
     week_hover: Option<usize>,
+    /// Tray balloons (title, text) shown after the App borrow ends.
+    notices: Vec<(String, String)>,
+    sync_auto: bool,
+    sync_error: Option<String>,
+    quit_after_sync: bool,
     week_pinned: Option<usize>,
     dirty: bool,
     sizing: bool,
@@ -296,6 +301,7 @@ impl App {
             started: now, saved: now, retry_at: 0, send_after: now + SEND_DELAY_MS,
             input_reader: InputReader::default(), input: model::InputActivity::default(), paused: false,
             week_hover: None, week_pinned: None,
+            notices: Vec::new(), sync_auto: false, sync_error: None, quit_after_sync: false,
             dirty: false, sizing: false,
             activity: "Takip açık".into(), sync: None, linking: None,
             ui: None, cover_rx: None, cover_attempted: HashSet::new(),
@@ -545,8 +551,10 @@ impl App {
         let running = running_games(&self.store.games);
         let today = local_day();
         let mut closed = false;
+        let hidden = self.window.is_null() || unsafe { IsWindowVisible(self.window) } == 0;
         for (index, game) in self.store.games.iter_mut().enumerate() {
             let before = game.played_ms;
+            let was_running = game.running;
             if input.new_input {
                 game.unverified_ms = 0;
             }
@@ -555,6 +563,9 @@ impl App {
             }
             if let Ok(running) = &running {
                 closed |= game.observe(running.contains(&index), input.counted_ms, input.unverified_ms, today);
+            }
+            if hidden && !was_running && game.running {
+                self.notices.push(("Kayıt başladı".into(), format!("{} açıldı, süre kaydediliyor.", game.name())));
             }
             self.dirty |= game.played_ms != before;
         }
@@ -610,14 +621,20 @@ impl App {
         };
         self.sync = None;
         let mut error = None;
+        let mut sent = Vec::new();
         for entry in outcome {
             match entry.result {
                 Ok(()) => {
-                    if let Some(link) = self.store.games.iter_mut()
-                        .filter_map(|game| game.hltb.as_mut())
-                        .find(|link| link.record_id == entry.record_id && link.user_id == entry.user_id)
+                    if let Some(game) = self.store.games.iter_mut().find(|game| game.hltb.as_ref()
+                        .is_some_and(|link| link.record_id == entry.record_id && link.user_id == entry.user_id))
                     {
-                        link.confirm_sync(entry.seconds);
+                        let name = game.name().to_owned();
+                        if let Some(link) = game.hltb.as_mut() {
+                            if link.confirmed_seconds != entry.seconds {
+                                sent.push(format!("{name}: {}", model::format_hms(entry.seconds)));
+                            }
+                            link.confirm_sync(entry.seconds);
+                        }
                         self.dirty = true;
                     }
                 }
@@ -627,6 +644,14 @@ impl App {
         if error.is_none() {
             self.retry_at = 0;
         }
+        if self.sync_auto && !self.quit_after_sync {
+            if let Some(error) = &error {
+                self.notices.push(("HLTB'ye gönderilemedi".into(), error.clone()));
+            } else if !sent.is_empty() {
+                self.notices.push(("HLTB'ye gönderildi".into(), sent.join("\n")));
+            }
+        }
+        self.sync_error = error.clone();
         self.activity = error.unwrap_or_else(|| "HowLongToBeat süreleri güncellendi.".into());
         self.save_and_report();
     }
@@ -679,6 +704,8 @@ impl App {
         match worker {
             Ok(_) => {
                 self.sync = Some(receiver);
+                self.sync_auto = !force;
+                self.sync_error = None;
                 self.activity = "HowLongToBeat güncelleniyor…".into();
             }
             Err(_) => self.activity = "HowLongToBeat işlemi başlatılamadı.".into(),
@@ -1115,13 +1142,24 @@ fn tray(window: HWND, operation: u32) -> bool {
 }
 
 fn notify_background(window: HWND) {
+    balloon(window, "Oyun Saat arka planda açık",
+        "Oyun süreleri kaydedilmeye devam ediyor. Tamamen kapatmak için sistem tepsisindeki Oyun Saat simgesine sağ tıklayıp Çıkış’ı seç.");
+}
+
+/// Copy `text` into a fixed UTF-16 buffer, cut to fit and always NUL-terminated.
+fn copy_wide(target: &mut [u16], text: &str) {
+    let text: Vec<u16> = text.encode_utf16().take(target.len() - 1).collect();
+    target[..text.len()].copy_from_slice(&text);
+    target[text.len()] = 0;
+}
+
+/// Show a tray balloon (a toast on Windows 10/11).
+fn balloon(window: HWND, title: &str, text: &str) {
     let mut data = tray_data(window);
     data.uFlags = NIF_INFO;
     data.dwInfoFlags = NIIF_INFO;
-    let title = wide("Oyun Saat arka planda açık");
-    let message = wide("Oyun süreleri kaydedilmeye devam ediyor. Tamamen kapatmak için sistem tepsisindeki Oyun Saat simgesine sağ tıklayıp Çıkış’ı seç.");
-    data.szInfoTitle[..title.len()].copy_from_slice(&title);
-    data.szInfo[..message.len()].copy_from_slice(&message);
+    copy_wide(&mut data.szInfoTitle, title);
+    copy_wide(&mut data.szInfo, text);
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &data); }
 }
 
@@ -1213,6 +1251,54 @@ fn row_context_menu(window: HWND, lparam: LPARAM) {
     }
 }
 
+fn quit_now(window: HWND) {
+    let saved = app(|app| {
+        app.sample(awake_ms());
+        app.finish_sync();
+        app.save_and_report()
+    }).unwrap_or(false);
+    if saved { unsafe { DestroyWindow(window); } }
+    else { info(window, "Süreler diske yazılamadı. Uygulama açık bırakıldı."); }
+}
+
+/// Quit, but first offer to send times HLTB has not received yet.
+fn quit(window: HWND) {
+    let Some((pending, waiting)) = app(|app| {
+        if app.quit_after_sync { return (false, true); }
+        app.sample(awake_ms());
+        app.finish_sync();
+        (app.sync.is_some() || (app.sync_pending() && network::has_cookie(&app.dir)), false)
+    }) else { return; };
+    if waiting {
+        return;
+    }
+    if !pending {
+        quit_now(window);
+        return;
+    }
+    let answer = unsafe {
+        MessageBoxW(window,
+            wide("HowLongToBeat'e gönderilmeyi bekleyen süre var.\n\nEvet: gönderip kapat\nHayır: göndermeden kapat (süre bu bilgisayarda kalır, sonra gönderilir)\nİptal: açık kalsın").as_ptr(),
+            wide(TITLE).as_ptr(), MB_YESNOCANCEL | MB_ICONQUESTION)
+    };
+    match answer {
+        IDYES => {
+            app(|app| {
+                app.quit_after_sync = true;
+                if app.save_and_report() {
+                    app.start_sync(awake_ms(), true);
+                }
+                if app.sync.is_some() {
+                    app.activity = "HLTB'ye gönderiliyor, bitince kapanacak…".into();
+                }
+                app.refresh();
+            });
+        }
+        IDNO => quit_now(window),
+        _ => {}
+    }
+}
+
 fn command(window: HWND, id: usize) {
     match id {
         OPEN => show(window),
@@ -1247,15 +1333,7 @@ fn command(window: HWND, id: usize) {
             ShellExecuteW(window, wide("open").as_ptr(), wide("https://howlongtobeat.com/").as_ptr(),
                 null(), null(), SW_SHOWNORMAL);
         },
-        QUIT => {
-            let saved = app(|app| {
-                app.sample(awake_ms());
-                app.finish_sync();
-                app.save_and_report()
-            }).unwrap_or(false);
-            if saved { unsafe { DestroyWindow(window); } }
-            else { info(window, "Süreler diske yazılamadı. Uygulama açık bırakıldı."); }
-        }
+        QUIT => quit(window),
         _ => {}
     }
 }
@@ -1616,6 +1694,20 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                 if visible { app.refresh(); }
                 linked
             }).flatten();
+            for (title, text) in app(|app| std::mem::take(&mut app.notices)).unwrap_or_default() {
+                balloon(window, &title, &text);
+            }
+            let quit_state = app(|app| {
+                if !app.quit_after_sync || app.sync.is_some() { return None; }
+                app.quit_after_sync = false;
+                Some(app.sync_error.take())
+            }).flatten();
+            match quit_state {
+                Some(None) => { quit_now(window); return 0; }
+                Some(Some(error)) => info(window, &format!(
+                    "HowLongToBeat'e gönderilemedi: {error}\n\nUygulama açık kalıyor, süre bu bilgisayarda duruyor.")),
+                None => {}
+            }
             match linked {
                 Some(Ok(link)) => confirm_link(window, link),
                 Some(Err(error)) => info(window, &error),
