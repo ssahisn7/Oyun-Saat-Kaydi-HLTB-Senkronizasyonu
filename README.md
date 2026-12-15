@@ -2,7 +2,7 @@
 
 Oyun Saat, Windows’ta oyun sürelerini arka planda kaydeder. Bunun asıl amacı gayri resmi edindiğin oyunların sürelerini kaydetmek. Uygulama sistem tepsisinde çalışır ve süreleri bilgisayarında saklar.
 
-v0.2.2’de boştayken de arka planda oyun takip ederken de 3,3–3,5 MB RAM kullanıldığı ölçüldü; yeni arayüzde henüz ölçülmedi.
+v0.3.8’de pencere açıkken 2,7–2,8 MB, tepsiye küçültülünce (oyun takip ederken de) 2,4 MB RAM kullanıldığı ölçüldü.
 
 **[Windows için v0.3.8 sürümünü indir](https://github.com/ssahisn7/Oyun-Saat-Kaydi-HLTB-Senkronizasyonu/releases/download/v0.3.8/OyunSaat-0.3.8-windows-x64.zip)**
 
