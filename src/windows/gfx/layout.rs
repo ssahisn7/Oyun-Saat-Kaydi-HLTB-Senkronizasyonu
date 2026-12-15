@@ -41,6 +41,11 @@ pub struct Layout {
     pub status: Rect,
 }
 
+pub const TOTAL_W: i32 = 150;
+pub const WEEK_W: i32 = 206;
+pub const WEEK_H: i32 = 70;
+const STAT_MIN_H: i32 = 52;
+
 impl Layout {
     pub fn new(w: i32, h: i32) -> Self {
         // Gradually return the compact controls to their full sizes.
@@ -76,9 +81,9 @@ impl Layout {
         let hero = Rect::new(14, header_h, w - 28, hero_h);
         let list = Rect::new(15, hero.bottom() + gap, w - 30, available - hero_h);
 
-        let text_h = (hero_h * 46 / 100).clamp(92, 200).min(hero_h - 10);
+        let text_h = (hero_h * 36 / 100).clamp(84, 150).min(hero_h - 10);
         let inset = ((hero_h - text_h) / 2).min((hero_h / 11).clamp(5, 32));
-        let text = Rect::new(26, hero.y + inset, (hero.w - 24).min(420), text_h);
+        let text = Rect::new(26, hero.y + inset, (hero.w - 24).min(360), text_h);
         let x = text.x + 10;
         let width = text.w - 20;
         let (eyebrow, name) = if text_h < 90 {
@@ -91,19 +96,19 @@ impl Layout {
         };
         let clock_label = Rect::new(x, name.bottom(), width - 140, 15);
         let clock_y = clock_label.bottom() + 2;
-        let clock = Rect::new(x, clock_y, clock_label.w, (text.bottom() - clock_y - 4).min(76));
+        let clock = Rect::new(x, clock_y, clock_label.w, (text.bottom() - clock_y - 4).min(52));
         let totals_y = clock_label.y + (clock.bottom() - clock_label.y - 32) / 2;
         let hero_total = Rect::new(clock.right() + 12, totals_y, 128, 16);
         let hero_hltb = Rect::new(hero_total.x, hero_total.bottom(), hero_total.w, 16);
 
         let bottom = hero.bottom() - 14;
         let room = bottom - text.bottom() - 8;
-        let total = (room >= 68).then(|| {
-            let height = room.min(92);
-            Rect::new(28, bottom - height, 190, height)
+        let total = (room >= STAT_MIN_H).then(|| {
+            let height = room.min(WEEK_H);
+            Rect::new(28, bottom - height, TOTAL_W, height)
         });
-        let weekly = (room >= 92 && hero.w >= 28 + 190 + 12 + 262)
-            .then(|| Rect::new(hero.right() - 14 - 262, bottom - 92, 262, 92));
+        let weekly = (room >= WEEK_H && hero.w >= 28 + TOTAL_W + 12 + WEEK_W)
+            .then(|| Rect::new(hero.right() - 14 - WEEK_W, bottom - WEEK_H, WEEK_W, WEEK_H));
 
         Self { header, title, version, badge, hero, text, eyebrow, name, clock_label, clock, hero_total, hero_hltb,
             total, weekly, list, buttons, status }
@@ -177,8 +182,10 @@ mod tests {
             (l.total.is_some(), l.weekly.is_some())
         };
         assert_eq!(cards(760, 650), (true, true));
-        assert_eq!(cards(760, 500), (true, false));
-        assert_eq!(cards(760, 450), (false, false));
-        assert_eq!(cards(480, 800), (true, false));
+        assert_eq!(cards(760, 500), (true, true));
+        assert_eq!(cards(760, 480), (true, false));
+        assert_eq!(cards(760, 460), (false, false));
+        assert_eq!(cards(480, 800), (true, true));
+        assert_eq!(cards(400, 800), (true, false));
     }
 }

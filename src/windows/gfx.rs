@@ -664,10 +664,10 @@ impl UiResources {
             draw_rect_border_thick(dc, r.x, r.y, r.w, r.h, NAVY, 2);
         }
         let total = games.iter().map(|g| g.played_ms).fold(0, u64::saturating_add);
-        draw_text_rect(dc, self.font_eyebrow, MUTED, "Toplam", card.x + 12, card.y + 9,
-            card.right() - 8, card.y + 32, left);
+        draw_text_rect(dc, self.font_eyebrow, MUTED, "Toplam", card.x + 10, card.y + 5,
+            card.right() - 6, card.y + 23, left);
         draw_text_rect(dc, self.font_row_name, INK, &model::format_hours_minutes(total),
-            card.x + 12, card.y + 33, card.right() - 6, card.bottom() - 8, left);
+            card.x + 10, card.y + 23, card.right() - 6, card.bottom() - 5, left);
 
         let Some(chart) = layout.weekly else { return };
         let y = chart.y;
@@ -675,18 +675,18 @@ impl UiResources {
         let totals = model::weekly_totals(games, &days);
         let week = totals.iter().copied().fold(0, u64::saturating_add);
         let caption = format!("Bu hafta: {}", model::format_hours_minutes(week));
-        draw_text_rect(dc, self.font_eyebrow, INK, &caption, chart.x + 12, y + 4, chart.right() - 6, y + 25, left);
+        draw_text_rect(dc, self.font_eyebrow, INK, &caption, chart.x + 10, y + 3, chart.right() - 6, y + 21, left);
 
         let peak = totals.into_iter().max().unwrap_or(0).max(1);
         for (i, ms) in totals.into_iter().enumerate() {
-            let center = chart.x + 23 + i as i32 * 36;
-            let height = if ms == 0 { 3 } else { (u128::from(ms) * 39 / u128::from(peak)).max(6) as i32 };
-            let bottom = y + 67;
+            let center = chart.x + 19 + i as i32 * 28;
+            let height = if ms == 0 { 3 } else { (u128::from(ms) * 26 / u128::from(peak)).max(5) as i32 };
+            let bottom = y + 50;
             let color = if i == 6 { ORANGE } else { MINT };
-            unsafe { fill_solid(dc, center - 12, bottom - height, 24, height, color); }
-            draw_rect_border(dc, center - 12, bottom - height, 24, height, NAVY);
-            draw_text_rect(dc, self.font_status, INK, days[i].weekday(), center - 18,
-                bottom + 1, center + 18, chart.bottom() - 3, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+            unsafe { fill_solid(dc, center - 9, bottom - height, 18, height, color); }
+            draw_rect_border(dc, center - 9, bottom - height, 18, height, NAVY);
+            draw_text_rect(dc, self.font_status, INK, days[i].weekday(), center - 14,
+                bottom + 1, center + 14, chart.bottom() - 3, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
         }
     }
 
