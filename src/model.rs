@@ -8,6 +8,8 @@ pub const AFK_MS: u64 = 300_000;
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 pub struct Store {
     pub games: Vec<Game>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged: Vec<Merge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowRect>,
 }
@@ -150,7 +152,87 @@ impl Game {
     }
 }
 
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+pub struct Merge {
+    from_paths: Vec<String>,
+    into_exe: String,
+}
+
 impl Store {
+    pub fn merge_question(&self, from: usize, into: usize) -> Result<String, &'static str> {
+        let (Some(a), Some(b)) = (self.games.get(from), self.games.get(into)) else {
+            return Err("Listeden iki farklı oyun seç.");
+        };
+        if from == into { return Err("Listeden iki farklı oyun seç.") }
+        if a.running || b.running { return Err("Birleştirmeden önce iki oyunu da kapat.") }
+        if matches!((&a.hltb, &b.hltb), (Some(l), Some(r)) if l.record_id != r.record_id) {
+            return Err("HLTB kayıtları farklı. Önce birinin HLTB bağlantısını kes.");
+        }
+        Ok(format!("{} ile {} birleşsin mi? Süreler toplanacak ({} + {}).",
+            a.name(), b.name(), format_ms(a.played_ms), format_ms(b.played_ms)))
+    }
+
+    pub fn merge_into(&mut self, from: usize, into: usize) -> Result<usize, &'static str> {
+        self.merge_question(from, into)?;
+        self.merged.push(Merge {
+            from_paths: self.games[from].locations().map(str::to_owned).collect(),
+            into_exe: self.games[into].exe.clone(),
+        });
+        Ok(self.combine(from, into))
+    }
+
+    fn combine(&mut self, from: usize, into: usize) -> usize {
+        let source = self.games.remove(from);
+        let index = into - usize::from(from < into);
+        let target = &mut self.games[index];
+        let total = target.played_ms.saturating_add(source.played_ms);
+        target.hltb = first_link(&source, target, total, &mut Summary::default());
+        target.played_ms = total;
+        for path in source.locations() { target.add_path(path) }
+        if target.display_name.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            target.display_name = source.display_name;
+        }
+        if target.custom_icon.is_none() { target.custom_icon = source.custom_icon }
+        for (day, ms) in source.daily {
+            let value = target.daily.entry(day).or_default();
+            *value = value.saturating_add(ms);
+        }
+        index
+    }
+
+    // Replay the same redirects on all three snapshots BEFORE computing deltas.
+    // A row already containing both paths is a no-op, including on crash recovery.
+    fn redirected(&self, redirects: &[Merge]) -> Store {
+        let mut out = self.clone();
+        for rule in redirects {
+            let owns = |g: &Game, path: &str| g.locations().any(|p| same_path(p, path));
+            let mut target = out.games.iter().position(|g| owns(g, &rule.into_exe));
+            let target_missing = target.is_none();
+            for path in &rule.from_paths {
+                let Some(i) = out.games.iter().position(|g| owns(g, path)) else { continue };
+                target = Some(match target {
+                    Some(j) if j != i => out.combine(i, j),
+                    _ => i,
+                });
+            }
+            if let Some(i) = target {
+                let game = &mut out.games[i];
+                if target_missing {
+                    // The target may have been added and merged while offline.
+                    let old = std::mem::replace(&mut game.exe, rule.into_exe.clone());
+                    game.add_path(&old);
+                }
+                for path in &rule.from_paths { game.add_path(path) }
+            }
+        }
+        out
+    }
+
+    pub fn merge_choices(&self, from: usize) -> Vec<(usize, String)> {
+        self.games.iter().enumerate().filter(|(i, _)| *i != from)
+            .map(|(i, g)| (i, format!("{}  —  {}  ·  {}", g.name(), format_ms(g.played_ms), g.exe))).collect()
+    }
+
     // A filename alone is only a suggestion in the interactive file picker.
     pub fn path_candidate(&self, path: &str) -> Option<usize> {
         let name = |p: &str| p.rsplit(['/', '\\']).next().unwrap_or_default().to_lowercase();
@@ -188,10 +270,10 @@ fn first_link(local: &Game, disk: &Game, total: u64, summary: &mut Summary) -> O
         } else {
             // HLTB holds the larger confirmation; each side's unsent change
             // (target − its own confirmation, may be negative) is added once.
-            let unsent = |k: &Link, ms: u64| k.target(ms) as i64 - k.confirmed_seconds as i64;
+            let unsent = |k: &Link, ms: u64| k.target(ms) as i128 - k.confirmed_seconds as i128;
             link.confirmed_seconds = d.confirmed_seconds.max(l.confirmed_seconds);
-            target = (link.confirmed_seconds as i64 + unsent(l, local.played_ms)
-                + unsent(d, disk.played_ms)).max(0) as u64;
+            target = (link.confirmed_seconds as i128 + unsent(l, local.played_ms)
+                + unsent(d, disk.played_ms)).clamp(0, u64::MAX as i128) as u64;
             link.pending_seconds = None;
             if link.cover_image.is_none() { link.cover_image = l.cover_image.clone() }
         }
@@ -234,11 +316,24 @@ fn merge_game(base: Option<&Game>, local: &Game, disk: &Game, summary: &mut Summ
     out
 }
 
-/// Keep current row indices and runtime state intact. A missing baseline means
-/// independent histories. Subsequent saves only apply signed changes since base.
+/// A missing baseline means independent histories. Subsequent saves only
+/// apply signed changes since base, including for obsolete game rows.
 pub fn merge(base: Option<&Store>, memory: &Store, disk: &Store) -> (Store, Summary) {
     let mut summary = Summary::default();
-    let mut result = Store { games: vec![], window: memory.window };
+    let mut merged = disk.merged.clone();
+    for rule in memory.merged.iter().chain(base.into_iter().flat_map(|b| &b.merged)) {
+        if !merged.contains(rule) { merged.push(rule.clone()) }
+    }
+    let (local_copy, disk_copy, base_copy);
+    let (memory, disk, base) = if merged.is_empty() {
+        (memory, disk, base)
+    } else {
+        local_copy = memory.redirected(&merged);
+        disk_copy = disk.redirected(&merged);
+        base_copy = base.map(|b| b.redirected(&merged));
+        (&local_copy, &disk_copy, base_copy.as_ref())
+    };
+    let mut result = Store { games: vec![], merged, window: memory.window };
     let mut used = vec![false; disk.games.len()];
     for local in &memory.games {
         let previous = base.and_then(|s| s.find_game(local).map(|i| &s.games[i]));
@@ -743,7 +838,7 @@ mod tests {
 
     fn sample(exe: &str, ms: u64) -> Store {
         Store { games: vec![Game { exe: exe.into(), played_ms: ms,
-            daily: BTreeMap::from([("2026-12-18".into(), ms)]), ..Default::default() }], window: None }
+            daily: BTreeMap::from([("2026-12-18".into(), ms)]), ..Default::default() }], ..Default::default() }
     }
 
     #[test]
@@ -791,6 +886,71 @@ mod tests {
     fn link(record_id: u64, confirmed: u64, target: u64, ms: u64) -> Link {
         Link { record_id, user_id: 1, game_id: 10, base_seconds: target, local_at_link_ms: ms,
             confirmed_seconds: confirmed, pending_seconds: None, cover_image: None }
+    }
+
+    #[test]
+    fn manual_merge_preserves_target_and_adds_unsent_seconds_and_days() {
+        let mut s = sample("D:/game/a.exe", 5000);
+        let a = &mut s.games[0];
+        a.add_path("D:/game/another.exe");
+        a.display_name = Some("Kaynak".into());
+        a.custom_icon = Some("a.png".into());
+        a.hltb = Some(link(5, 120, 115, 5000));
+        let mut b = sample("/native/B", 7000).games.remove(0);
+        b.hltb = Some(link(5, 90, 110, 7000));
+        b.display_name = Some("Hedef".into());
+        b.daily.insert("2026-12-19".into(), 100);
+        s.games.push(b);
+        assert!(s.merge_question(0, 1).unwrap().contains("00:00:05 + 00:00:07"));
+        assert_eq!(s.merge_into(0, 1), Ok(0));
+        let g = &s.games[0];
+        assert_eq!(g.played_ms, 12000);
+        assert_eq!(g.daily["2026-12-18"], 12000);
+        assert_eq!(g.daily["2026-12-19"], 100);
+        assert_eq!(g.name(), "Hedef");
+        assert_eq!(g.custom_icon.as_deref(), Some("a.png"));
+        assert_eq!(g.paths, ["D:/game/a.exe", "D:/game/another.exe"]);
+        let l = g.hltb.as_ref().unwrap();
+        assert_eq!((l.confirmed_seconds, l.target(12000)), (120, 135));
+    }
+
+    #[test]
+    fn invalid_manual_merge_is_atomic_and_single_link_keeps_its_target() {
+        let mut s = sample("a", 3000);
+        s.games.push(sample("b", 5000).games.remove(0));
+        s.games[1].display_name = Some("Diğer".into());
+        s.games[1].hltb = Some(link(5, 10, 11, 5000));
+        s.games[0].hltb = Some(link(7, 10, 12, 3000));
+        let old = s.clone();
+        assert!(s.merge_into(1, 0).unwrap_err().contains("HLTB"));
+        assert!(s == old);
+        s.games[0].hltb = None;
+        s.games[0].running = true;
+        assert!(s.merge_into(1, 0).is_err());
+        s.games[0].running = false;
+        assert!(s.merge_into(1, 1).is_err());
+        s.merge_into(1, 0).unwrap();
+        assert_eq!(s.games[0].name(), "Diğer");
+        assert_eq!(s.games[0].hltb.as_ref().unwrap().target(8000), 11);
+    }
+
+    #[test]
+    fn chained_merges_replay_on_old_baseline_and_handle_signed_changes() {
+        let mut base = sample("a", 3000);
+        base.games.push(sample("b", 4000).games.remove(0));
+        base.games.push(sample("c", 5000).games.remove(0));
+        let mut a = base.clone();
+        a.merge_into(0, 1).unwrap();
+        a.merge_into(0, 1).unwrap();
+        let mut b = base.clone();
+        b.games[0].subtract_ms(1000);
+        let disk = merge(Some(&base), &a, &base).0;
+        let out = merge(Some(&base), &b, &disk).0;
+        assert_eq!(out.games.len(), 1);
+        assert_eq!(out.games[0].exe, "c");
+        assert_eq!(out.games[0].played_ms, 11000);
+        assert_eq!(out.games[0].daily["2026-12-18"], 11000);
+        assert!(merge(Some(&out), &out, &out).0 == out);
     }
 
     #[test]

@@ -7,20 +7,31 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(target_os = "linux")]
+mod mount;
+
 pub const WARNING: &str = "Ortak kayıt klasörüne yazılamıyor; süreler yerelde tutuluyor. Windows'ta Hızlı başlatmayı kapat.";
 type Replace = fn(&Path, &[u8]) -> io::Result<()>;
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     shared_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     shared_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared_uuid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared_relative: Option<PathBuf>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
 struct Remote {
     games: Vec<Game>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    merged: Vec<model::Merge>,
     #[serde(default)]
     shared_id: String,
     #[serde(default)]
@@ -59,6 +70,11 @@ pub struct Storage {
     pub offline: bool,
     retry: u64,
     pub invalidate_images: bool,
+    // Modal dialogs and pending link operations hold row indices across polls.
+    pub hold_rows: bool,
+    #[cfg(target_os = "linux")]
+    mount_attempted: bool,
+    mount_failed: bool,
 }
 
 pub struct Plan {
@@ -146,7 +162,12 @@ impl Storage {
             .map(|b| serde_json::from_slice(&b)).transpose()?.unwrap_or_default();
         let Local { mut store, history } = read(&local.join("games.json"))?
             .map(|b| serde_json::from_slice(&b)).transpose()?.unwrap_or_default();
-        let mut s = Self { local: local.into(), settings, history, replace, offline: false, retry: 0, invalidate_images: false };
+        let mut s = Self {
+            local: local.into(), settings, history, replace, offline: false, retry: 0,
+            invalidate_images: false, hold_rows: false, mount_failed: false,
+            #[cfg(target_os = "linux")]
+            mount_attempted: false,
+        };
         if s.active() {
             s.offline = true;
             if !s.assets().is_absolute() || fs::canonicalize(s.assets()).ok() == Some(fs::canonicalize(local)?) {
@@ -162,8 +183,48 @@ impl Storage {
 
     pub fn title(&self, title: &str) -> String {
         if !self.active() { return title.into() }
-        let status = if self.offline { " (yerelde bekliyor)" } else { "" };
+        let status = if self.offline && self.mount_failed {
+            " (Disk bağlanamadı, yerelde bekliyor)"
+        } else if self.offline { " (yerelde bekliyor)" } else { "" };
         format!("{title} — Ortak kayıt{} · {}", status, self.assets().display())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn warning(&self) -> &'static str {
+        if self.mount_failed { "Disk bağlanamadı. Süreler yerelde tutuluyor. Diskin takılı olduğunu kontrol et." }
+        else { WARNING }
+    }
+
+    fn shared_path(&mut self) -> io::Result<PathBuf> {
+        let dir = self.assets().to_owned();
+        self.mount_failed = false;
+        #[cfg(target_os = "linux")]
+        if !dir.join("games.json").is_file() {
+            if let (Some(uuid), Some(relative)) = (&self.settings.shared_uuid, &self.settings.shared_relative) {
+                self.mount_failed = true;
+                let new = mount::resolve(uuid, relative, &mut self.mount_attempted)?;
+                self.mount_failed = false;
+                if fs::canonicalize(&new)? == fs::canonicalize(&self.local)? {
+                    return Err(io::Error::other("Geçersiz ortak kayıt klasörü."));
+                }
+                return Ok(new)
+            }
+        }
+        Ok(dir)
+    }
+
+    fn remember(&mut self, dir: PathBuf, id: String, activating: bool) -> io::Result<()> {
+        let mut settings = if activating { Settings::default() } else { self.settings.clone() };
+        settings.shared_dir = Some(dir);
+        settings.shared_id = id;
+        #[cfg(target_os = "linux")]
+        mount::remember(&mut settings);
+        if settings != self.settings {
+            (self.replace)(&self.local.join("settings.json"), &serde_json::to_vec(&settings)?)?;
+            self.settings = settings;
+        }
+        self.mount_failed = false;
+        Ok(())
     }
 
     pub fn due(&self, now: u64) -> bool { self.offline && now >= self.retry }
@@ -194,7 +255,7 @@ impl Storage {
         let original = read(&dir.join("games.json"))?;
         let remote: Remote = original.as_deref().map(serde_json::from_slice).transpose()?.unwrap_or_default();
         let base = self.base(&remote);
-        let counts = model::merge(base, store, &Store { games: remote.games, window: None }).1;
+        let counts = model::merge(base, store, &Store { games: remote.games, merged: remote.merged, window: None }).1;
         let policy = if base.is_some() {"Yalnızca son birleştirmeden sonraki farklar aktarılacak."}
             else {"Eşleşen oyunların süreleri ve günlük kayıtları toplanacak."};
         let mut question = format!("{}\n{} oyun birleşecek, {} oyun eklenecek. {}\nMevcut kayıtlar yedeklenecek.",
@@ -214,9 +275,7 @@ impl Storage {
         if let Some(bytes) = read(&self.local.join("games.json"))? { backup(&self.local, &bytes)?; }
         if let Some(bytes) = &original { backup(&dir, bytes)?; }
         let id = self.transfer(store, &dir, original.as_deref(), true)?;
-        let settings = Settings { shared_dir: Some(dir), shared_id: id };
-        (self.replace)(&self.local.join("settings.json"), &serde_json::to_vec(&settings)?)?;
-        self.settings = settings;
+        self.remember(dir, id, true)?;
         self.offline = false;
         Ok(())
     }
@@ -238,11 +297,13 @@ impl Storage {
         if !self.active() || (self.offline && !self.due(now)) {
             return self.local_save(store);
         }
-        let dir = self.assets().to_owned();
-        let result = fs::read(dir.join("games.json")).and_then(|bytes| self.transfer(store, &dir, Some(&bytes), false));
+        let result = self.shared_path().and_then(|dir| {
+            let bytes = fs::read(dir.join("games.json"))?;
+            let id = self.transfer(store, &dir, Some(&bytes), false)?;
+            self.remember(dir, id, false)
+        });
         match result {
-            Ok(id) => {
-                self.settings.shared_id = id;
+            Ok(()) => {
                 self.invalidate_images |= self.offline;
                 self.offline = false;
             }
@@ -275,14 +336,20 @@ impl Storage {
         } else {
             &*store
         };
-        let disk = Store { games: std::mem::take(&mut remote.games), window: None };
+        let disk = Store { games: std::mem::take(&mut remote.games), merged: std::mem::take(&mut remote.merged), window: None };
+        if disk.merged.iter().any(|rule| !memory.merged.contains(rule)) &&
+            ((self.hold_rows && !activating) || memory.games.iter().any(|g| g.running)) {
+            return Err(io::Error::other("Ortak birleştirme oyun veya işlem bitince uygulanacak."));
+        }
         let (merged, _) = model::merge(base, memory, &disk);
         // Only persisted fields count. Running/session counters are skipped by serde.
-        let changed = serde_json::to_vec(&merged.games)? != serde_json::to_vec(&disk.games)?;
+        let changed = merged.merged != disk.merged || serde_json::to_vec(&merged.games)? != serde_json::to_vec(&disk.games)?;
         // A read-only mount can still contain newer games and confirmations.
         // Keep the disk values as baseline, never the unsent merged values.
         if !activating && self.offline {
             if let Err(error) = writable(dir) {
+                // Also retain a changed mount point for a readable NTFS volume.
+                if dir != self.assets() { self.remember(dir.to_owned(), id.clone(), false)?; }
                 self.settings.shared_id = id.clone();
                 let history = self.history.get_or_insert_with(|| History { client: stamp(), ..Default::default() });
                 history.bases.insert(id, disk);
@@ -301,13 +368,14 @@ impl Storage {
             remote.receipts.insert(history.client.clone(), nonce.clone());
             history.attempt = Some(Attempt { shared_id: id.clone(), nonce, sent: store.clone() });
             remote.games = merged.games.clone();
+            remote.merged = merged.merged.clone();
             self.local_save(store)?;
             if read(&dir.join("games.json"))?.as_deref() != bytes {
                 return Err(io::Error::other("Ortak kayıt değişti."));
             }
             (self.replace)(&dir.join("games.json"), &serde_json::to_vec(&remote)?)?;
         }
-        self.invalidate_images |= activating || store.games.iter().zip(&merged.games).any(|(a, b)| a.custom_icon != b.custom_icon || a.hltb != b.hltb);
+        self.invalidate_images |= activating || store.merged != merged.merged || store.games.iter().zip(&merged.games).any(|(a, b)| a.custom_icon != b.custom_icon || a.hltb != b.hltb);
         *store = merged;
         let history = self.history.as_mut().unwrap();
         history.attempt = None;

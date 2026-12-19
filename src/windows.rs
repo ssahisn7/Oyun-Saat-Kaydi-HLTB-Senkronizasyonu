@@ -82,6 +82,9 @@ const SUBTRACT_TIME: usize = 113;
 const REFRESH_HLTB: usize = 114;
 const SHARE: usize = 115;
 const UNSHARE: usize = 116;
+const ADD_PATH: usize = 117;
+const MERGE_GAME: usize = 118;
+const SHOW_PATHS: usize = 119;
 const LIST_ID: usize = 200;
 const WINDOW_STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 const BUTTONS: [(usize, &str); 9] = [
@@ -310,6 +313,8 @@ impl App {
     fn save(&mut self) -> io::Result<()> {
         if self.dirty || self.storage.due(awake_ms()) {
             let offline = self.storage.offline;
+            self.storage.hold_rows = self.linking.is_some() ||
+                (!self.window.is_null() && unsafe { IsWindowEnabled(self.window) } == 0);
             self.storage.save(&mut self.store,awake_ms())?;
             if offline != self.storage.offline {
                 unsafe { SetWindowTextW(self.window, wide(&self.storage.title(TITLE)).as_ptr()); }
@@ -773,7 +778,41 @@ fn ord_eq(left: &[u16], right: &[u16]) -> bool {
     unsafe { CompareStringOrdinal(left.as_ptr(), left.len() as i32, right.as_ptr(), right.len() as i32, 1) == CSTR_EQUAL as i32 }
 }
 
-fn add_game(window: HWND) {
+fn merge_game(window: HWND) {
+    let Some((from, choices)) = app(|a| a.selected().map(|i| (i, a.store.merge_choices(i)))).flatten()
+        else { return };
+    if choices.is_empty() { return info(window, "Listede başka oyun yok.") }
+    let Some(into) = dialog::merge_target(window, &choices) else { return };
+    let question = app(|a| {
+        a.sample(awake_ms());
+        a.store.merge_question(from, into)
+    });
+    let question = match question {
+        Some(Ok(q)) => q,
+        Some(Err(msg)) => return info(window, msg),
+        None => return,
+    };
+    if unsafe { MessageBoxW(window, wide(&question).as_ptr(), wide(TITLE).as_ptr(), MB_YESNO | MB_DEFBUTTON2) } != IDYES {
+        return
+    }
+    if let Some(Err(msg)) = app(|a| {
+        if a.sync.is_some() || a.linking.is_some() { return Err("HowLongToBeat işleminin bitmesini bekle.") }
+        a.sample(awake_ms());
+        let row = a.store.merge_into(from, into)?;
+        a.dirty = true;
+        a.activity = "Oyunlar birleştirildi.".into();
+        a.save_and_report();
+        if let Some(ui) = &mut a.ui { ui.clear_covers() }
+        a.sync_list_count();
+        unsafe { SendMessageW(a.list, LB_SETCURSEL, row, 0); }
+        a.refresh();
+        Ok(())
+    }) { info(window, msg) }
+}
+
+fn add_game(window: HWND, explicit: bool) {
+    let selected = app(|a| a.selected()).flatten();
+    if explicit && selected.is_none() { return }
     let Some(path) = choose_file(window, "Oyun programı\0*.exe\0") else { return; };
     let Some(path) = path.to_str() else {
         return info(window, "Bu dosya yolu desteklenmiyor.");
@@ -786,28 +825,32 @@ fn add_game(window: HWND) {
         let previous = wide(p);
         model::same_path(p, path) || ord_eq(&previous[..previous.len()-1], &exe[..exe.len()-1])
     }))) == Some(true) {
+        if explicit { return info(window, "Bu dosya zaten bir oyuna kayıtlı.") }
         app(|a| { a.activity = "Bu oyun zaten listede.".into(); a.refresh() });
         return;
     }
-    let candidate = app(|a| a.store.path_candidate(path).map(|i| (i, a.store.games[i].name().to_owned()))).flatten();
-    if let Some((index, name)) = candidate {
+    let target = if explicit {
+        selected
+    } else if let Some((index, name)) = app(|a| a.store.path_candidate(path)
+        .map(|i| (i, a.store.games[i].name().to_owned()))).flatten() {
         let question = format!("Bu dosya {name} oyununun Windows yolu olarak eklensin mi?");
         match unsafe { MessageBoxW(window, wide(&question).as_ptr(), wide(TITLE).as_ptr(), MB_YESNOCANCEL | MB_DEFBUTTON3) } {
-            IDYES => {
-                app(|a| {
-                    a.store.games[index].add_path(path);
-                    a.dirty = true;
-                    a.activity = "Windows yolu eklendi.".into();
-                    a.save_and_report();
-                    if let Some(ui) = &mut a.ui { ui.clear_covers() }
-                    unsafe { SendMessageW(a.list, LB_SETCURSEL, index, 0); }
-                    a.refresh();
-                });
-                return
-            }
-            IDNO => (),
+            IDYES => Some(index),
+            IDNO => None,
             _ => return,
         }
+    } else { None };
+    if let Some(index) = target {
+        app(|a| {
+            a.store.games[index].add_path(path);
+            a.dirty = true;
+            a.activity = "Windows yolu eklendi.".into();
+            a.save_and_report();
+            if let Some(ui) = &mut a.ui { ui.clear_covers() }
+            unsafe { SendMessageW(a.list, LB_SETCURSEL, index, 0); }
+            a.refresh();
+        });
+        return
     }
     app(|app| {
         app.store.games.push(Game { exe: path.into(), ..Default::default() });
@@ -941,7 +984,8 @@ fn subtract_game_time(window: HWND) {
         let removed = app.store.games[index].subtract_ms(minutes.saturating_mul(60_000));
         app.dirty |= removed > 0;
         app.activity = format!("Oyun süresinden {} çıkarıldı.", model::format_ms(removed));
-        if app.save_and_report() && removed > 0 && app.store.games[index].hltb.is_some() {
+        let send = removed > 0 && app.store.games[index].hltb.is_some();
+        if app.save_and_report() && send {
             // The correction is the user's decision, so it skips the post-close wait.
             if app.any_running() {
                 app.activity = format!("Oyun süresinden {} çıkarıldı. HLTB'ye oyunlar kapanınca gönderilecek.",
@@ -1312,6 +1356,10 @@ fn row_context_menu(window: HWND, lparam: LPARAM) {
     unsafe {
         let popup = CreatePopupMenu();
         if popup.is_null() { return; }
+        AppendMenuW(popup, MF_STRING, ADD_PATH, wide("Bu oyuna başka dosya ekle…").as_ptr());
+        AppendMenuW(popup, MF_STRING, MERGE_GAME, wide("Başka oyunla birleştir…").as_ptr());
+        AppendMenuW(popup, MF_STRING, SHOW_PATHS, wide("Kayıtlı yollar…").as_ptr());
+        AppendMenuW(popup, MF_SEPARATOR, 0, null());
         AppendMenuW(popup, MF_STRING, RENAME, wide("Adı değiştir…").as_ptr());
         AppendMenuW(popup, MF_STRING, SUBTRACT_TIME, wide("Süreden çıkar…").as_ptr());
         AppendMenuW(popup, MF_STRING, SET_ICON, wide("Simge seç…").as_ptr());
@@ -1381,7 +1429,14 @@ fn quit(window: HWND) {
 fn command(window: HWND, id: usize) {
     match id {
         OPEN => show(window),
-        ADD => add_game(window),
+        ADD | ADD_PATH => add_game(window, id == ADD_PATH),
+        MERGE_GAME => merge_game(window),
+        SHOW_PATHS => {
+            if let Some(paths) = app(|a| a.selected().map(|i|
+                a.store.games[i].locations().collect::<Vec<_>>().join("\n"))).flatten() {
+                info(window, &paths)
+            }
+        }
         LINK => link_game(window),
         LINK_HAR => link_game_from_har(window),
         RENAME => rename_game(window),

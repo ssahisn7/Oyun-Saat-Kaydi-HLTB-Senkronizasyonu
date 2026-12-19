@@ -115,3 +115,41 @@ fn proc_wine_z_drive_matches_windows_suffix() {
     fs::remove_dir_all(s.dir).unwrap();
     assert_eq!(found.unwrap(), HashSet::from([0]));
 }
+
+// Isolate the Cairo caches and polling state from GTK and the display server.
+// Run this test alone with --nocapture for diagnostic (non-asserted) PSS.
+#[test]
+fn idle_tracking_after_releasing_cairo_images() {
+    fn pss(stage: &str) {
+        if let Ok(text) = fs::read_to_string("/proc/self/smaps_rollup") {
+            if let Some(value) = text.lines().find(|l| l.starts_with("Pss:")) {
+                eprintln!("{stage} {value}");
+            }
+        }
+    }
+    let mut s = sample_state();
+    let original = s.store.clone();
+    {
+        let mut images = gfx::Images::default();
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, CLIENT_W, CLIENT_H).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        gfx::draw(&cr, CLIENT_W, CLIENT_H, &s, &mut images);
+        cr.status().unwrap();
+        pss("Cairo");
+    }
+    #[cfg(target_env = "gnu")]
+    ui::trim();
+    pss("Released");
+    let none = HashSet::new();
+    let day = today();
+    let start = s.last;
+    for i in 1..=28_800 {
+        let t = start + i * POLL;
+        assert!(s.observe(t, t, t, Some(&none), day).is_empty());
+        assert!(s.queue(t, false).is_empty());
+    }
+    pss("After 28800 polls");
+    assert!(s.store == original);
+    assert!(s.attempted.is_empty() && !s.dirty && !s.fetching && !s.busy());
+    fs::remove_dir_all(s.dir).unwrap();
+}

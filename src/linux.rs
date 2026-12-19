@@ -28,6 +28,9 @@ const RETRY: u64 = 300000;
 enum Action {
     Open,
     Add,
+    AddPath,
+    Combine,
+    Paths,
     Rename,
     Icon,
     Link,
@@ -114,7 +117,13 @@ impl State {
     fn save(&mut self) -> bool {
         if !self.dirty && !self.storage.due(now()) { return true }
         match self.storage.save(&mut self.store, now()) {
-            Ok(()) => { self.saved = now(); self.dirty = false; true }
+            Ok(()) => {
+                self.index = self.index.min(self.store.games.len().saturating_sub(1));
+                self.first = self.first.min(self.store.games.len().saturating_sub(1));
+                self.saved = now();
+                self.dirty = false;
+                true
+            }
             Err(e) => {
                 self.message = format!("Yerel kayıt yazılamadı. {e}");
                 false
@@ -165,7 +174,8 @@ impl State {
             Share => !self.busy(),
             Unshare => !self.busy() && self.storage.active(),
             Sync => !self.busy(),
-            Rename | Icon | Subtract => game.is_some(),
+            Combine => game.is_some() && !self.busy() && self.store.games.len() > 1,
+            Rename | Icon | Subtract | AddPath | Paths => game.is_some(),
             _ => true,
         }
     }
@@ -246,8 +256,10 @@ impl State {
 }
 
 struct App {
-    window: gtk::ApplicationWindow,
-    area: gtk::DrawingArea,
+    application: glib::WeakRef<gtk::Application>,
+    _hold: gio::ApplicationHoldGuard,
+    window: glib::WeakRef<gtk::ApplicationWindow>,
+    area: glib::WeakRef<gtk::DrawingArea>,
     state: RefCell<State>,
     images: RefCell<gfx::Images>,
     bus: Option<gio::DBusConnection>,
@@ -257,10 +269,37 @@ struct App {
 }
 
 impl App {
-    fn show(&self) { self.window.present(); }
+    fn show(self: &Rc<Self>) {
+        if let Some(window) = self.window.upgrade() {
+            window.present();
+            return
+        }
+        let Some(gtkapp) = self.application.upgrade() else { return };
+        let area =
+            gtk::DrawingArea::builder().focusable(true).width_request(MIN_W).height_request(MIN_H).build();
+        let window = gtk::ApplicationWindow::builder().application(&gtkapp).title(self.state.borrow().storage.title(TITLE)).child(&area).build();
+        let mut rect = self.state.borrow().store.window.unwrap_or(WindowRect {
+            x: 0, y: 0, w: CLIENT_W, h: CLIENT_H, maximized: false,
+        });
+        if let Some(monitor) = WidgetExt::display(&window).monitors().item(0).and_then(|m|
+            m.downcast::<gtk::gdk::Monitor>().ok()) {
+            let g = monitor.geometry();
+            rect = rect.clamp_to_work_area((0, 0, g.width(), g.height()), (MIN_W, MIN_H));
+        }
+        window.set_default_size(rect.w, rect.h);
+        if rect.maximized { window.maximize() }
+        self.window.set(Some(&window));
+        self.area.set(Some(&area));
+        self.bind(&window, &area);
+        window.present();
+    }
+
+    fn redraw(&self) {
+        if let Some(area) = self.area.upgrade() { area.queue_draw() }
+    }
 
     fn notify(&self, title: &str, text: &str) {
-        if self.window.is_visible() && self.window.is_active() { return }
+        if self.window.upgrade().is_some_and(|w| w.is_active()) { return }
         if let Some(bus) = &self.bus {
             let hints = std::collections::HashMap::<String, glib::Variant>::new();
             let args = ("Oyun Saat", 0u32, ID, title, glib::markup_escape_text(text).as_str(),
@@ -287,7 +326,9 @@ impl App {
         let title = s.storage.title(TITLE);
         let changed = running != s.running();
         drop(s);
-        if self.window.title().as_deref() != Some(&title) { self.window.set_title(Some(&title)) }
+        if let Some(window) = self.window.upgrade() {
+            if window.title().as_deref() != Some(&title) { window.set_title(Some(&title)) }
+        }
         if changed { tray::update(self) }
         for (title, msg) in notices { self.notify(title, &msg); }
     }
@@ -332,7 +373,7 @@ impl App {
             if !s.save() { error = Some(s.message.clone()) }
             let quit = std::mem::take(&mut s.quit_after_sync);
             drop(s);
-            app.area.queue_draw();
+            app.redraw();
             if quit {
                 if let Some(msg) = error {
                     app.info(&format!("HowLongToBeat'e gönderilemedi. {msg}\nUygulama açık kalıyor, süre bu bilgisayarda duruyor."));
@@ -349,7 +390,7 @@ impl App {
 
     fn covers(self: &Rc<Self>) {
         let mut s = self.state.borrow_mut();
-        if s.storage.offline || s.fetching || !self.window.is_visible() { return }
+        if s.storage.offline || s.fetching || self.window.upgrade().is_none() { return }
         let Some((id, record, url)) = s.store.games.iter().filter_map(|g| g.hltb.as_ref()).find(|l|
             l.game_id > 0 && !s.attempted.contains(&l.game_id) &&
             !s.storage.assets().join(format!("covers/{}.png",l.game_id)).is_file()).map(|l| (l.game_id, l.record_id,
@@ -377,7 +418,7 @@ impl App {
                 s.dirty = true;
                 s.save();
                 app.images.replace(Default::default());
-                app.area.queue_draw();
+                app.redraw();
             }
             drop(s);
             app.covers();
@@ -421,16 +462,25 @@ fn takeover(bus: &gio::DBusConnection) -> bool {
 }
 
 pub fn run() {
+    // Before GTK, GLib or worker threads can read the process environment.
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        std::env::set_var("GSK_RENDERER", "cairo");
+    }
     glib::set_application_name("Oyun Saat");
     if let Err(e) = gtk::init() { eprintln!("GTK açılamadı. {e}"); return }
+    if std::env::args_os().nth(1).is_some_and(|a| a == browser::HELPER) {
+        if let Err(e) = browser::helper() { eprintln!("Giriş penceresi açılamadı. {e}") }
+        return
+    }
     if let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) {
         if !takeover(&bus) { return }
     }
     let app = gtk::Application::builder().application_id(ID).register_session(true).build();
     let hidden = std::env::args_os().any(|v| v == "--tray");
+    let current = std::cell::OnceCell::<Rc<App>>::new();
     app.connect_activate(move |gtkapp| {
-        if let Some(window) = gtkapp.windows().first() {
-            window.present();
+        if let Some(app) = current.get() {
+            app.show();
             return
         }
         let state = match State::open(glib::home_dir().join(".local/share/oyun-saat")) {
@@ -445,27 +495,18 @@ pub fn run() {
             }
         };
         gtk::Window::set_default_icon_name(ID);
-        let area =
-            gtk::DrawingArea::builder().focusable(true).width_request(MIN_W).height_request(MIN_H).build();
-        let window = gtk::ApplicationWindow::builder().application(gtkapp).title(state.storage.title(TITLE)).child(&area).build();
-        let mut rect = state.store.window.unwrap_or(WindowRect {
-            x: 0, y: 0, w: CLIENT_W, h: CLIENT_H, maximized: false,
-        });
-        if let Some(monitor) = WidgetExt::display(&window).monitors().item(0).and_then(|m|
-            m.downcast::<gtk::gdk::Monitor>().ok()) {
-            let g = monitor.geometry();
-            rect = rect.clamp_to_work_area((0, 0, g.width(), g.height()), (MIN_W, MIN_H));
-        }
-        window.set_default_size(rect.w, rect.h);
-        if rect.maximized { window.maximize() }
         let app = Rc::new(App {
-            window, area, bus: gtkapp.dbus_connection(), state: RefCell::new(state),
+            application: gtkapp.downgrade(), _hold: gtkapp.hold(),
+            window: Default::default(), area: Default::default(), bus: gtkapp.dbus_connection(), state: RefCell::new(state),
             images: Default::default(), tray: Cell::new(false), revision: Cell::new(1),
             modal: Cell::new(false),
         });
-        app.bind();
+        let _ = current.set(app.clone());
         tray::register(&app, hidden);
-        if app.state.borrow().storage.offline { app.info(crate::storage::WARNING) }
+        if app.state.borrow().storage.offline {
+            let warning = app.state.borrow().storage.warning();
+            app.info(warning)
+        }
         let logout = app.clone();
         gtkapp.connect_query_end(move |_| {
             logout.placement();
@@ -479,8 +520,8 @@ pub fn run() {
         glib::timeout_add_local(Duration::from_millis(POLL), move || {
             app.sample();
             if !app.modal.get() { app.sync(false) }
-            if app.window.is_visible() {
-                app.area.queue_draw();
+            if app.window.upgrade().is_some() {
+                app.redraw();
                 app.covers();
             }
             glib::ControlFlow::Continue

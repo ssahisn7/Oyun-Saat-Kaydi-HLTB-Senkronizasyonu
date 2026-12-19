@@ -154,3 +154,35 @@ fn text_entry<T>(parent: HWND, title: &str, prompt: &str, current: &str, action:
     }
     None
 }
+
+pub fn merge_target(parent: HWND, choices: &[(usize, String)]) -> Option<usize> {
+    let window = create(parent, "OyunSaat.Merge", "Hedef oyunu seç", 570, 340, Some(procedure), false);
+    if window.is_null() { return None }
+    let list = control(window, "LISTBOX", "", WS_TABSTOP | WS_BORDER | WS_VSCROLL | WS_HSCROLL,
+        20, [14, 14, 526, 228]);
+    control(window, "BUTTON", "Seç", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK as usize, [372, 254, 80, 26]);
+    control(window, "BUTTON", "İptal", WS_TABSTOP, IDCANCEL as usize, [460, 254, 80, 26]);
+    unsafe {
+        let mut extent = 0;
+        for (i, (_, text)) in choices.iter().enumerate() {
+            let text = wide(text);
+            if SendMessageW(list, LB_ADDSTRING, 0, text.as_ptr() as isize) != i as isize {
+                DestroyWindow(window);
+                return None
+            }
+            extent = extent.max(text.len() * 10);
+        }
+        SendMessageW(list, LB_SETHORIZONTALEXTENT, extent, 0);
+        SendMessageW(list, LB_SETCURSEL, 0, 0);
+    }
+    let modal = Modal::open(parent, window);
+    unsafe { SetFocus(list); }
+    while let Some(mut message) = modal.next() {
+        if message.hwnd == window && message.message == ACTION {
+            let selected = unsafe { SendMessageW(list, LB_GETCURSEL, 0, 0) };
+            return choices.get(selected as usize).map(|c| c.0);
+        }
+        modal.dispatch(&mut message);
+    }
+    None
+}

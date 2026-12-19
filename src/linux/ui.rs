@@ -7,6 +7,13 @@ use gtk::{
 use std::{os::unix::fs::PermissionsExt, time::{SystemTime, UNIX_EPOCH}};
 type Result<T> = std::result::Result<T, String>;
 
+#[cfg(target_env = "gnu")]
+pub(super) fn trim() {
+    unsafe extern "C" { fn malloc_trim(pad: usize) -> i32; }
+    // glibc releases unused heap pages. No application pointers are passed.
+    unsafe { malloc_trim(0); }
+}
+
 fn startup() -> io::Result<bool> {
     let dir = glib::home_dir().join(".config/autostart");
     let path = dir.join("oyun-saat.desktop");
@@ -37,7 +44,8 @@ fn limited_file(path: &Path, max: u64) -> Result<Vec<u8>> {
 
 impl App {
     fn layout(&self) -> Layout {
-        Layout::new(self.area.width().max(MIN_W), self.area.height().max(MIN_H))
+        let Some(area) = self.area.upgrade() else { return Layout::new(MIN_W, MIN_H) };
+        Layout::new(area.width().max(MIN_W), area.height().max(MIN_H))
     }
 
     fn select(&self, i: usize) {
@@ -45,22 +53,22 @@ impl App {
         let mut s = self.state.borrow_mut();
         s.index = i.min(s.store.games.len().saturating_sub(1));
         s.first = s.first.min(s.index).max((s.index + 1).saturating_sub(rows));
-        self.area.queue_draw();
+        self.redraw();
     }
 
     fn scroll(&self, delta: i32) {
         let mut s = self.state.borrow_mut();
         let limit = s.store.games.len().saturating_sub((self.layout().list.h / ROW_H) as usize);
         s.first = s.first.saturating_add_signed(delta as isize).min(limit);
-        self.area.queue_draw();
+        self.redraw();
     }
 
     pub(super) fn placement(&self) {
-        if !self.window.is_visible() { return }
+        let Some(window) = self.window.upgrade().filter(|w| w.is_visible()) else { return };
         let mut s = self.state.borrow_mut();
-        let (w, h) = self.window.default_size();
+        let (w, h) = window.default_size();
         let rect = WindowRect {
-            x: 0, y: 0, w: w.max(MIN_W), h: h.max(MIN_H), maximized: self.window.is_maximized(),
+            x: 0, y: 0, w: w.max(MIN_W), h: h.max(MIN_H), maximized: window.is_maximized(),
         };
         if s.store.window != Some(rect) {
             s.store.window = Some(rect);
@@ -68,23 +76,35 @@ impl App {
         }
     }
 
-    pub(super) fn bind(self: &Rc<Self>) {
+    pub(super) fn bind(self: &Rc<Self>, window: &gtk::ApplicationWindow, area: &gtk::DrawingArea) {
         let a = self.clone();
-        self.area.set_draw_func(move |_, cr, w, h| gfx::draw(cr, w, h, &a.state.borrow(),
+        area.set_draw_func(move |_, cr, w, h| gfx::draw(cr, w, h, &a.state.borrow(),
             &mut a.images.borrow_mut()));
         let a = self.clone();
-        self.area.connect_resize(move |_, _, _| { a.scroll(0); a.placement() });
+        area.connect_resize(move |_, _, _| { a.scroll(0); a.placement() });
         let a = self.clone();
-        self.window.connect_maximized_notify(move |_| a.placement());
+        window.connect_maximized_notify(move |_| a.placement());
         let a = self.clone();
-        self.window.connect_show(move |_| a.covers());
+        window.connect_show(move |_| a.covers());
         let a = self.clone();
-        self.window.connect_close_request(move |win| {
+        window.connect_close_request(move |win| {
             a.placement();
             if a.tray.get() {
-                win.set_visible(false);
+                if a.modal.get() { return glib::Propagation::Stop }
+                a.window.set(None);
+                a.area.set(None);
+                win.destroy();
                 a.images.replace(Default::default());
-                a.state.borrow_mut().save();
+                {
+                    let mut s = a.state.borrow_mut();
+                    s.hover = None;
+                    s.pressed = None;
+                    s.attempted = HashSet::new();
+                    s.save();
+                }
+                // Let GTK drop the last signal-stack references before trimming.
+                #[cfg(target_env = "gnu")]
+                glib::idle_add_local_once(trim);
                 a.notify("Oyun Saat arka planda açık",
                     "Oyun süreleri kaydedilmeye devam ediyor. Tamamen kapatmak için sistem tepsisinden Çıkış’ı seç.");
             } else { a.command(Quit) }
@@ -95,16 +115,16 @@ impl App {
         motion.connect_motion(move |_, x, y| {
             let day = a.layout().weekly_day_at(x as i32, y as i32);
             let mut s = a.state.borrow_mut();
-            if s.hover != day { s.hover = day; a.area.queue_draw() }
+            if s.hover != day { s.hover = day; a.redraw() }
         });
         let a = self.clone();
-        motion.connect_leave(move |_| { a.state.borrow_mut().hover = None; a.area.queue_draw() });
-        self.area.add_controller(motion);
+        motion.connect_leave(move |_| { a.state.borrow_mut().hover = None; a.redraw() });
+        area.add_controller(motion);
         let click = gtk::GestureClick::new();
         click.set_button(0);
         let a = self.clone();
         click.connect_pressed(move |gesture, _, x, y| {
-            a.area.grab_focus();
+            if let Some(area) = a.area.upgrade() { area.grab_focus(); }
             let (x, y) = (x as i32, y as i32);
             let left = gesture.current_button() == 1;
             let right = gesture.current_button() == 3;
@@ -133,7 +153,7 @@ impl App {
                     gfx::hit(r, x, y)).filter(|&i| s.enabled(BUTTONS[i].0));
                 s.focus = s.pressed;
             } else if right { drop(s); a.popup(x, y, false); }
-            a.area.queue_draw()
+            a.redraw()
         });
         let a = self.clone();
         click.connect_released(move |_, _, x, y| {
@@ -141,14 +161,14 @@ impl App {
             if let Some(i) = pressed.filter(|&i| gfx::hit(a.layout().buttons[i], x as i32, y as i32)) {
                 a.command(BUTTONS[i].0)
             }
-            a.area.queue_draw();
+            a.redraw();
         });
-        self.area.add_controller(click);
+        area.add_controller(click);
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL
             | gtk::EventControllerScrollFlags::DISCRETE);
         let a = self.clone();
         scroll.connect_scroll(move |_, _, dy| { a.scroll(dy as i32); glib::Propagation::Stop });
-        self.area.add_controller(scroll);
+        area.add_controller(scroll);
         let key = gtk::EventControllerKey::new();
         let a = self.clone();
         key.connect_key_pressed(move |_, k, _, mods| {
@@ -173,7 +193,7 @@ impl App {
                         if n == 9 || s.enabled(BUTTONS[n].0) { break }
                     }
                     s.focus = (n < 9).then_some(n);
-                    a.area.queue_draw()
+                    a.redraw()
                 }
                 Key::space | Key::Return => if let Some(j) = focus { a.command(BUTTONS[j].0) },
                 Key::q if mods.contains(gdk::ModifierType::CONTROL_MASK) => a.command(Quit),
@@ -181,16 +201,18 @@ impl App {
             }
             glib::Propagation::Stop
         });
-        self.area.add_controller(key);
+        area.add_controller(key);
     }
 
     fn popup(self: &Rc<Self>, x: i32, y: i32, row: bool) {
         let popup = gtk::Popover::new();
-        popup.set_parent(&self.area);
+        let Some(area) = self.area.upgrade() else { return };
+        popup.set_parent(&area);
         popup.set_pointing_to(Some(&gdk::Rectangle::new(x, y, 1, 1)));
         let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let actions: &[(Action, &str)] = if row {
-            &[(Rename, "Adı değiştir…"), (Subtract, "Süreden çıkar…"), (Icon, "Simge seç…"),
+            &[(AddPath, "Bu oyuna başka dosya ekle…"), (Combine, "Başka oyunla birleştir…"),
+                (Paths, "Kayıtlı yollar…"), (Rename, "Adı değiştir…"), (Subtract, "Süreden çıkar…"), (Icon, "Simge seç…"),
                 (Reset, "Varsayılan kapak"), (Link, "HLTB bağla…"), (Refresh, "HLTB'den süreyi yenile"),
                 (Unlink, "HLTB bağlantısını kes"), (Site, "Siteyi aç")]
         } else { &tray::ITEMS };
@@ -215,13 +237,13 @@ impl App {
         popup.popup()
     }
 
-    pub(super) fn info(&self, msg: &str) {
+    pub(super) fn info(self: &Rc<Self>, msg: &str) {
         self.show();
-        gtk::AlertDialog::builder().message(msg).build().show(Some(&self.window))
+        gtk::AlertDialog::builder().message(msg).build().show(self.window.upgrade().as_ref())
     }
     async fn ask(&self, msg: &str, buttons: &[&str]) -> i32 {
         let cancel = buttons.len() as i32 - 1;
-        gtk::AlertDialog::builder().message(msg).buttons(buttons).cancel_button(cancel).default_button(cancel).build().choose_future(Some(&self.window)).await.unwrap_or(cancel)
+        gtk::AlertDialog::builder().message(msg).buttons(buttons).cancel_button(cancel).default_button(cancel).build().choose_future(self.window.upgrade().as_ref()).await.unwrap_or(cancel)
     }
     async fn choose(&self, title: &str, extension: Option<&str>) -> Option<PathBuf> {
         let dialog = gtk::FileDialog::builder().title(title).modal(true).build();
@@ -234,7 +256,7 @@ impl App {
             dialog.set_filters(Some(&filters));
             dialog.set_default_filter(Some(&filter));
         }
-        dialog.open_future(Some(&self.window)).await.ok()?.path()
+        dialog.open_future(self.window.upgrade().as_ref()).await.ok()?.path()
     }
     // GtkDialog supplies a modal response future for custom content on GTK 4.
     #[allow(deprecated)]
@@ -245,7 +267,7 @@ impl App {
             ("Oyun adını değiştir", "Görünen ad (boş bırakırsan dosya adı kullanılır)", "Kaydet")
         };
         let dialog =
-            gtk::Dialog::builder().modal(true).title(title).transient_for(&self.window).default_width(400).build();
+            gtk::Dialog::builder().modal(true).title(title).transient_for(&self.window.upgrade()?).default_width(400).build();
         let label = gtk::Label::new(Some(prompt));
         let entry = gtk::Entry::builder().max_length(120).activates_default(true).build();
         if !subtract {
@@ -273,8 +295,28 @@ impl App {
             }
             label.set_text("Dakika için sıfırdan büyük bir tam sayı gir.")
         };
-        dialog.close();
+        dialog.destroy();
         result
+    }
+
+    #[allow(deprecated)]
+    async fn pick_target(&self, choices: &[(usize, String)]) -> Option<usize> {
+        let dialog = gtk::Dialog::builder().modal(true).title("Hedef oyunu seç")
+            .transient_for(&self.window.upgrade()?).default_width(520).default_height(320).build();
+        let list = gtk::ListBox::new();
+        for (_, text) in choices {
+            let label = gtk::Label::builder().label(text).xalign(0.0).margin_top(6).margin_bottom(6)
+                .ellipsize(gtk::pango::EllipsizeMode::End).build();
+            label.set_tooltip_text(Some(text));
+            list.append(&label);
+        }
+        list.select_row(list.row_at_index(0).as_ref());
+        dialog.content_area().append(&gtk::ScrolledWindow::builder().vexpand(true).child(&list).build());
+        dialog.add_buttons(&[("İptal", ResponseType::Cancel), ("Seç", ResponseType::Accept)]);
+        let accept = dialog.run_future().await == ResponseType::Accept;
+        let selected = list.selected_row().map(|row| row.index() as usize);
+        dialog.destroy();
+        accept.then_some(choices.get(selected?)?.0)
     }
 
     pub(super) fn command(self: &Rc<Self>, action: Action) {
@@ -285,21 +327,41 @@ impl App {
             return
         }
         self.modal.set(true);
+        self.state.borrow_mut().storage.hold_rows = true;
         let a = self.clone();
         glib::spawn_future_local(async move {
             if let Err(e) = a.handle(action).await {
                 a.state.borrow_mut().message = e.clone();
                 a.info(&e)
             }
+            a.state.borrow_mut().storage.hold_rows = false;
             a.modal.set(false);
-            a.area.queue_draw();
+            a.redraw();
             a.covers();
         });
     }
     async fn handle(self: &Rc<Self>, action: Action) -> Result<()> {
         let index = self.state.borrow().index;
         match action {
-            Add => {
+            Paths => {
+                let text = self.state.borrow().store.games[index].locations().collect::<Vec<_>>().join("\n");
+                self.ask(&text, &["Tamam"]).await;
+            }
+            Combine => {
+                let choices = self.state.borrow().store.merge_choices(index);
+                let Some(target) = self.pick_target(&choices).await else { return Ok(()) };
+                self.sample();
+                let question = self.state.borrow().store.merge_question(index, target)?;
+                if self.ask(&question, &["Evet", "Hayır"]).await != 0 { return Ok(()) }
+                self.sample();
+                let mut s = self.state.borrow_mut();
+                let row = s.store.merge_into(index, target)?;
+                s.changed("Oyunlar birleştirildi.");
+                drop(s);
+                self.images.replace(Default::default());
+                self.select(row);
+            }
+            Add | AddPath => {
                 let Some(path) = self.choose("Oyunun çalıştırılabilir dosyasını seç",
                     None).await else { return Ok(()) };
                 let path = path.canonicalize().map_err(|e| e.to_string())?;
@@ -309,7 +371,15 @@ impl App {
                     return Err("Çalıştırılabilir bir Linux dosyası veya .exe seç.".into())
                 }
                 if self.state.borrow().store.games.iter().any(|g| g.locations().any(|p| tracking::same(p, exe))) {
+                    if action == AddPath { return Err("Bu dosya zaten bir oyuna kayıtlı.".into()) }
                     self.state.borrow_mut().message = "Bu oyun zaten listede.".into();
+                    return Ok(())
+                }
+                if action == AddPath {
+                    let mut s = self.state.borrow_mut();
+                    s.store.games[index].add_path(exe);
+                    s.changed("Oyun dosyası eklendi.");
+                    self.images.replace(Default::default());
                     return Ok(())
                 }
                 let candidate = self.state.borrow().store.path_candidate(exe);
@@ -400,7 +470,7 @@ impl App {
                 self.show();
                 let plan = if action == Share {
                     let dialog = gtk::FileDialog::builder().title("Ortak kayıt klasörü").modal(true).build();
-                    let Some(dir) = dialog.select_folder_future(Some(&self.window)).await.ok().and_then(|f| f.path()) else { return Ok(()) };
+                    let Some(dir) = dialog.select_folder_future(self.window.upgrade().as_ref()).await.ok().and_then(|f| f.path()) else { return Ok(()) };
                     let plan = {
                         let s = self.state.borrow();
                         s.storage.plan(&s.store, dir).map_err(|e| e.to_string())?
@@ -415,11 +485,13 @@ impl App {
                     if let Some(plan) = plan {
                         storage.enable(store, plan)
                     } else { storage.disable(store) }.map_err(|e|format!("Ortak kayıt ayarı değiştirilemedi. {e}"))?;
+                    s.index = s.index.min(s.store.games.len().saturating_sub(1));
+                    s.first = s.first.min(s.index);
                     s.attempted.clear();
                     s.message = "Kayıt klasörü güncellendi.".into();
                 }
                 self.images.replace(Default::default());
-                self.window.set_title(Some(&self.state.borrow().storage.title(TITLE)));
+                if let Some(w) = self.window.upgrade() { w.set_title(Some(&self.state.borrow().storage.title(TITLE))) }
                 tray::update(self);
             }
             Startup => {
@@ -463,7 +535,7 @@ impl App {
                     game.hltb.clone().ok_or("Oyun bağlı değil.")?
                 };
                 self.state.borrow_mut().message = "HLTB süresi okunuyor…".into();
-                self.area.queue_draw();
+                self.redraw();
                 let seconds = gio::spawn_blocking(move ||
                     network::Session::open(&network::load_cookie(&dir)?)?.read_progress(&link)).await.map_err(|_|
                     "Süre okunamadı.")??;
@@ -492,9 +564,9 @@ impl App {
                 (link, "Profil kaydı".into(), cookie)
             }
             _ => {
-                let Some((id, cookie)) = browser::choose(&self.window, &dir).await? else { return Ok(()) };
+                let Some((id, cookie)) = browser::choose(&self.window.upgrade().ok_or("Pencere kapalı.")?).await? else { return Ok(()) };
                 self.state.borrow_mut().message = "HowLongToBeat kaydı doğrulanıyor…".into();
-                self.area.queue_draw();
+                self.redraw();
                 gio::spawn_blocking(move || -> Result<_> {
                     let (link, title) = network::Session::open(&cookie)?.link(id)?;
                     Ok((link, title, cookie))
@@ -565,11 +637,11 @@ impl App {
         }
     }
 
-    pub(super) fn finish(&self) {
+    pub(super) fn finish(self: &Rc<Self>) {
         self.placement();
         self.sample();
         if self.state.borrow_mut().save() {
-            if let Some(app) = self.window.application() { app.quit() }
+            if let Some(app) = self.application.upgrade() { app.quit() }
         } else {
             self.info("Süreler diske yazılamadı. Uygulama açık bırakıldı.")
         }

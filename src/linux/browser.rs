@@ -9,6 +9,9 @@ use gtk4::{
 use std::{
     path::Path, ptr::null_mut, ffi::{CStr, CString, c_char, c_void},
     time::Duration,
+    io::{self, BufRead, BufReader, Write},
+    os::{fd::{AsFd, AsRawFd, OwnedFd}, unix::net::UnixStream},
+    process::{Command, Stdio},
 };
 type Obj = *mut glib::gobject_ffi::GObject;
 type Ptr = *mut c_void;
@@ -26,6 +29,7 @@ unsafe extern "C" {
     fn webkit_web_view_get_type() -> usize;
     fn webkit_web_view_load_uri(view: Obj, uri: *const c_char);
     fn webkit_web_view_stop_loading(view: Obj);
+    fn webkit_web_view_terminate_web_process(view: Obj);
     fn webkit_navigation_policy_decision_get_navigation_action(decision: Obj) -> Ptr;
     fn webkit_navigation_action_get_request(action: Ptr) -> Ptr;
     fn webkit_uri_request_get_uri(request: Ptr) -> *const c_char;
@@ -121,10 +125,10 @@ fn navigate(view: &gtk::Widget, uri: &str) {
     }
 }
 
-fn create(profile: &Path) -> Result<(gtk::Widget, glib::Object), String> {
+fn create(profile: &Path) -> Result<(gtk::Widget, glib::Object, glib::Object), String> {
     std::fs::create_dir_all(profile).map_err(|e| e.to_string())?;
     let path = |p: &Path| CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
-    let (view, manager) = unsafe {
+    let (view, manager, session) = unsafe {
         let session: glib::Object = from_glib_full(webkit_network_session_new(path(profile).as_ptr(),
             path(&profile.join("cache")).as_ptr()));
         let m = webkit_network_session_get_cookie_manager(session.as_ptr());
@@ -132,7 +136,7 @@ fn create(profile: &Path) -> Result<(gtk::Widget, glib::Object), String> {
         let view =
             glib::Object::builder_with_type(from_glib(webkit_web_view_get_type())).property("network-session",
             &session).build().downcast::<gtk::Widget>().map_err(|_| "WebKit açılamadı.")?;
-        (view, from_glib_none(m))
+        (view, from_glib_none(m), session)
     };
     // Like WebView2's NavigationStarting (main frame only): sub-frames such as
     // captcha widgets may load from other hosts, but the page itself stays on HLTB.
@@ -163,14 +167,56 @@ fn create(profile: &Path) -> Result<(gtk::Widget, glib::Object), String> {
             navigate(view, SITE);
         }
     });
-    Ok((view, manager))
+    Ok((view, manager, session))
 }
+
+type Selection = Result<Option<(u64, String)>, String>;
+pub const HELPER: &str = "--hltb-dialog";
+
+// WebKit's process-wide context can keep a network process even after the
+// last view is gone. Limit its lifetime to one dialog. Use a private socket
+// for the result so session cookies never reach stdout, arguments or a file.
+fn launch() -> io::Result<Selection> {
+    let (reader, writer) = UnixStream::pair()?;
+    let mut child = Command::new(std::env::current_exe()?).arg(HELPER)
+        .stdin(Stdio::from(OwnedFd::from(writer))).spawn()?;
+    let mut line = String::new();
+    let read = BufReader::new(reader).read_line(&mut line);
+    if !child.wait()?.success() { return Err(io::Error::other("WebKit kapandı.")) }
+    read?;
+    Ok(serde_json::from_str(&line)?)
+}
+
+pub async fn choose(parent: &gtk::ApplicationWindow) -> Selection {
+    parent.set_sensitive(false);
+    let result = gio::spawn_blocking(launch).await;
+    parent.set_sensitive(true);
+    parent.present();
+    result.map_err(|_| "Giriş penceresi kapandı.")?
+        .map_err(|e| format!("Giriş penceresi açılamadı. {e}"))?
+}
+
+pub fn helper() -> io::Result<()> {
+    let mut socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    socket.peer_addr()?;
+    // Do not orphan a login window if the tracker exits during login.
+    glib::unix_fd_add_local(socket.as_raw_fd(), glib::IOCondition::HUP, |_, _| std::process::exit(0));
+    let dir = glib::home_dir().join(".local/share/oyun-saat");
+    let result = glib::MainContext::default().block_on(dialog(&dir));
+    serde_json::to_writer(&mut socket, &result)?;
+    socket.write_all(b"\n")
+}
+
 // GtkAlertDialog cannot embed a WebKit view.
 #[allow(deprecated)]
-pub async fn choose(parent: &gtk::ApplicationWindow, dir: &Path) -> Result<Option<(u64, String)>, String> {
-    let (view, manager) = create(&dir.join("hltb-browser"))?;
+async fn dialog(dir: &Path) -> Selection {
+    let (view, manager, session) = create(&dir.join("hltb-browser"))?;
     let dialog =
-        gtk::Dialog::builder().transient_for(parent).modal(true).title("HowLongToBeat • howlongtobeat.com").default_width(1000).default_height(740).width_request(650).height_request(420).build();
+        gtk::Dialog::builder().modal(true).title("HowLongToBeat • howlongtobeat.com").default_width(1000).default_height(740).width_request(650).height_request(420).build();
+    dialog.connect_close_request(|d| {
+        d.response(Response::Cancel);
+        glib::Propagation::Stop
+    });
     let status = gtk::Label::new(Some("HowLongToBeat açılıyor…"));
     status.set_wrap(true);
     status.set_margin_top(10);
@@ -218,7 +264,13 @@ pub async fn choose(parent: &gtk::ApplicationWindow, dir: &Path) -> Result<Optio
             _ => break Ok(None),
         }
     };
-    dialog.close();
+    unsafe {
+        webkit_web_view_stop_loading(view.as_ptr().cast());
+        webkit_web_view_terminate_web_process(view.as_ptr().cast());
+    }
+    dialog.content_area().remove(&view);
+    dialog.destroy();
+    drop((view, manager, session));
     result
 }
 

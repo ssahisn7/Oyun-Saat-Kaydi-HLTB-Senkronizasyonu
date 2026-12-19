@@ -259,3 +259,93 @@ fn offline_retry_then_reopen_counts_once() {
     s.save(&mut m, 200).unwrap();
     assert_eq!(total(&f.shared), 3_733_133);
 }
+
+fn two_games(f: &Fixture) {
+    let mut m = load(&f.a);
+    m.games.push(Game { exe: "/native/different.x86_64".into(), played_ms: 4000,
+        daily: BTreeMap::from([("2026-12-19".into(), 4000)]), ..Default::default() });
+    write(&f.a, &m);
+    f.enable(&f.a);
+    f.enable(&f.b);
+}
+
+#[test]
+fn manual_merge_and_extra_path_survive_both_clients_reopening() {
+    let f = Fixture::new();
+    two_games(&f);
+    let (mut s, mut m) = open(&f.a);
+    m.games[0].add_path("C:/other/game.exe");
+    s.save(&mut m, 110).unwrap();
+    assert!(open(&f.b).1.games[0].locations().any(|p| p == "C:/other/game.exe"));
+    m.merge_into(0, 1).unwrap();
+    s.save(&mut m, 120).unwrap();
+    check(&f.shared, 9000);
+    for dir in [&f.b, &f.a, &f.b] {
+        let (_, m) = open(dir);
+        check(dir, 9000);
+        check(&f.shared, 9000);
+        assert_eq!(m.games[0].exe, "/native/different.x86_64");
+        assert_eq!(m.games[0].locations().count(), 4);
+        assert_eq!(m.merged.len(), 1);
+    }
+}
+
+#[test]
+fn offline_time_on_removed_game_moves_once_even_after_a_restart() {
+    let f = Fixture::new();
+    two_games(&f);
+    let hidden = f.root.join("unmounted");
+    fs::rename(&f.shared, &hidden).unwrap();
+    let (mut b, mut stale) = open(&f.b);
+    add(&mut stale, 1234);
+    stale.games[0].add_path("/offline/alternate");
+    b.save(&mut stale, 110).unwrap();
+    fs::rename(hidden, &f.shared).unwrap();
+    let (mut a, mut m) = open(&f.a);
+    m.merge_into(0, 1).unwrap();
+    add(&mut m, 300);
+    a.save(&mut m, 120).unwrap();
+    check(&f.shared, 9300);
+    let (_, m) = open(&f.b);
+    assert!(m.games[0].locations().any(|p| p == "/offline/alternate"));
+    check(&f.shared, 10534);
+    open(&f.a);
+    open(&f.b);
+    check(&f.a, 10534);
+    check(&f.b, 10534);
+    check(&f.shared, 10534);
+}
+
+#[test]
+fn retry_defers_external_merge_while_a_dialog_uses_row_indices() {
+    let f = Fixture::new();
+    two_games(&f);
+    let (mut b, mut stale) = open(&f.b);
+    let (mut a, mut m) = open(&f.a);
+    m.merge_into(1, 0).unwrap();
+    a.save(&mut m, 110).unwrap();
+    b.hold_rows = true;
+    add(&mut stale, 220);
+    b.save(&mut stale, 200).unwrap();
+    assert!(b.offline);
+    assert_eq!(stale.games.len(), 2);
+    b.hold_rows = false;
+    b.save(&mut stale, 60200).unwrap();
+    check(&f.shared, 9220);
+    check(&f.b, 9220);
+}
+
+#[test]
+fn new_offline_target_keeps_its_exe_after_merging_a_shared_game() {
+    let f = Fixture::new();
+    f.enable(&f.a);
+    f.enable(&f.b);
+    let (mut a, mut m) = open(&f.a);
+    m.games.push(Game { exe: "C:/version2.exe".into(), ..Default::default() });
+    m.merge_into(0, 1).unwrap();
+    a.save(&mut m, 110).unwrap();
+    let (_, m) = open(&f.b);
+    assert_eq!(m.games[0].exe, "C:/version2.exe");
+    assert_eq!(m.games[0].locations().count(), 3);
+    check(&f.shared, 5000);
+}
