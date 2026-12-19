@@ -1,6 +1,6 @@
 [package]
 name = "oyun-saat"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 
 [features]
@@ -17,7 +17,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader",
   "Win32_System_SystemInformation", "Win32_System_Com", "Win32_System_Registry", "Win32_System_WindowsProgramming", "Win32_System_Threading",
   "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse",
-  "Win32_UI_Input_XboxController", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"
+  "Win32_UI_Input_XboxController", "Win32_UI_Shell_Common", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"
 ] }
 
 [target.'cfg(windows)'.dependencies]
@@ -31,3 +31,8 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk4 = { version = "0.10.3", features = ["v4_10"] }
+# Enable PNG streams on GTK's existing Cairo dependency.
+cairo-rs = { version = "0.21", features = ["png"] }

@@ -5,7 +5,7 @@ pub const MAX_CUSTOM_ICON_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_CUSTOM_ICON_DIM: u32 = 8192;
 pub const AFK_MS: u64 = 300_000;
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 pub struct Store {
     pub games: Vec<Game>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -33,9 +33,11 @@ impl WindowRect {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 pub struct Game {
     pub exe: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     pub played_ms: u64,
@@ -104,6 +106,155 @@ impl Game {
     }
 }
 
+pub fn windows_path(s: &str) -> bool {
+    s.starts_with(r"\\") || matches!(s.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
+fn normalized(path: &str) -> String {
+    let path = path.trim_start_matches(r"\\?\").replace('\\', "/").to_lowercase();
+    if !path.contains("//") { return path }
+    let mut slash = false;
+    path.chars().filter(|&c| {
+        let repeated = slash && c == '/';
+        slash = c == '/';
+        !repeated
+    }).collect()
+}
+
+pub fn same_path(a: &str, b: &str) -> bool {
+    a == b || (windows_path(a) && windows_path(b) && normalized(a) == normalized(b))
+}
+
+/// Only a drive-qualified path can match a different mount point.
+pub fn mapped_path(a: &str, b: &str) -> bool {
+    let (win, unix) = if windows_path(a) { (a, b) } else { (b, a) };
+    if !unix.starts_with('/') || !windows_path(win) { return false }
+    let win = normalized(win);
+    let Some(suffix) = win.get(2..).filter(|_| win.as_bytes().get(1) == Some(&b':')) else { return false };
+    suffix.split('/').filter(|s| !s.is_empty()).count() >= 2 && normalized(unix).ends_with(suffix)
+}
+
+impl Game {
+    pub fn locations(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.exe.as_str()).chain(self.paths.iter().map(String::as_str))
+    }
+
+    pub fn add_path(&mut self, path: &str) {
+        if !self.locations().any(|p| same_path(p, path)) {
+            self.paths.push(path.into());
+        }
+    }
+
+    fn matches(&self, other: &Game, compare: fn(&str, &str) -> bool) -> bool {
+        self.locations().any(|p| other.locations().any(|q| compare(p, q)))
+    }
+}
+
+impl Store {
+    // A filename alone is only a suggestion in the interactive file picker.
+    pub fn path_candidate(&self, path: &str) -> Option<usize> {
+        let name = |p: &str| p.rsplit(['/', '\\']).next().unwrap_or_default().to_lowercase();
+        self.games.iter().position(|g| g.locations().any(|p| mapped_path(p, path)))
+            .or_else(|| self.games.iter().position(|g| g.locations().any(|p| name(p) == name(path))))
+    }
+
+    pub fn find_game(&self, game: &Game) -> Option<usize> {
+        self.games.iter().position(|g| g.matches(game, same_path))
+            .or_else(|| self.games.iter().position(|g| g.matches(game, mapped_path)))
+    }
+}
+
+fn delta(disk: u64, memory: u64, base: u64) -> u64 {
+    if memory >= base { disk.saturating_add(memory - base) }
+    else { disk.saturating_sub(base - memory) }
+}
+
+#[derive(Default)]
+pub struct Summary {
+    pub matched: usize,
+    pub added: usize,
+    pub conflicts: Vec<String>,
+}
+
+fn first_link(local: &Game, disk: &Game, total: u64, summary: &mut Summary) -> Option<Link> {
+    let (mut link, mut target) = match (&local.hltb, &disk.hltb) {
+        (None, None) => return None,
+        (Some(l), None) => (l.clone(), l.target(local.played_ms)),
+        (_, Some(d)) => (d.clone(), d.target(disk.played_ms)),
+    };
+    if let (Some(l), Some(d)) = (&local.hltb, &disk.hltb) {
+        if l.record_id != d.record_id {
+            summary.conflicts.push(disk.name().into());
+        } else {
+            // HLTB holds the larger confirmation; each side's unsent change
+            // (target − its own confirmation, may be negative) is added once.
+            let unsent = |k: &Link, ms: u64| k.target(ms) as i64 - k.confirmed_seconds as i64;
+            link.confirmed_seconds = d.confirmed_seconds.max(l.confirmed_seconds);
+            target = (link.confirmed_seconds as i64 + unsent(l, local.played_ms)
+                + unsent(d, disk.played_ms)).max(0) as u64;
+            link.pending_seconds = None;
+            if link.cover_image.is_none() { link.cover_image = l.cover_image.clone() }
+        }
+    }
+    // Combining historical play must not schedule a second upload of it.
+    link.local_at_link_ms = total;
+    link.base_seconds = target;
+    Some(link)
+}
+
+fn merge_game(base: Option<&Game>, local: &Game, disk: &Game, summary: &mut Summary) -> Game {
+    let mut out = disk.clone();
+    for p in local.locations() { out.add_path(p) }
+    out.running = local.running;
+    out.session_ms = local.session_ms;
+    out.unverified_ms = local.unverified_ms;
+    out.played_ms = delta(disk.played_ms, local.played_ms, base.map_or(0, |g| g.played_ms));
+    let removed = base.into_iter().flat_map(|g| g.daily.keys()).filter(|day| !local.daily.contains_key(*day));
+    for day in local.daily.keys().chain(removed) {
+        let value = |g: &Game| g.daily.get(day).copied().unwrap_or(0);
+        let ms = delta(value(disk), value(local), base.map_or(0, value));
+        if ms == 0 { out.daily.remove(day); } else { out.daily.insert(day.clone(), ms); }
+    }
+    if let Some(b) = base {
+        if local.display_name != b.display_name { out.display_name = local.display_name.clone() }
+        if local.custom_icon != b.custom_icon { out.custom_icon = local.custom_icon.clone() }
+        if local.hltb != b.hltb {
+            out.hltb = local.hltb.clone();
+            if let (Some(l), Some(d)) = (&mut out.hltb, &disk.hltb) {
+                if disk.hltb != b.hltb && (d.record_id != l.record_id || d.confirmed_seconds > l.confirmed_seconds) {
+                    out.hltb = Some(d.clone());
+                }
+            }
+        }
+    } else {
+        if out.display_name.is_none() { out.display_name = local.display_name.clone() }
+        if local.custom_icon.is_some() { out.custom_icon = local.custom_icon.clone() }
+        out.hltb = first_link(local, disk, out.played_ms, summary);
+    }
+    out
+}
+
+/// Keep current row indices and runtime state intact. A missing baseline means
+/// independent histories. Subsequent saves only apply signed changes since base.
+pub fn merge(base: Option<&Store>, memory: &Store, disk: &Store) -> (Store, Summary) {
+    let mut summary = Summary::default();
+    let mut result = Store { games: vec![], window: memory.window };
+    let mut used = vec![false; disk.games.len()];
+    for local in &memory.games {
+        let previous = base.and_then(|s| s.find_game(local).map(|i| &s.games[i]));
+        if let Some(i) = disk.find_game(local).filter(|&i| !used[i]) {
+            used[i] = true;
+            summary.matched += 1;
+            result.games.push(merge_game(previous, local, &disk.games[i], &mut summary));
+        } else {
+            summary.added += 1;
+            result.games.push(local.clone());
+        }
+    }
+    result.games.extend(disk.games.iter().enumerate().filter(|(i, _)| !used[*i]).map(|(_, g)| g.clone()));
+    (result, summary)
+}
+
 #[derive(Default)]
 pub struct InputActivity {
     last_input: Option<u64>,
@@ -130,7 +281,7 @@ impl InputActivity {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub struct Link {
     pub record_id: u64,
     pub user_id: u64,
@@ -195,7 +346,11 @@ impl LocalDay {
             + year.div_euclid(400) + (153 * month + 2) / 5 + day - 1)
     }
 
-    fn key(self) -> String {
+    pub(crate) fn since_epoch(days: i32) -> Self {
+        Self(Self::from_ymd(1970, 1, 1).0 + days)
+    }
+
+    pub(crate) fn key(self) -> String {
         let era = self.0.div_euclid(146097);
         let day = self.0.rem_euclid(146097);
         let year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
@@ -365,6 +520,7 @@ mod tests {
     #[test]
     fn counts_only_intervals_with_a_running_game_at_both_samples() {
         let mut game = Game {
+            paths: vec![],
             exe: "C:\\GOG\\game.exe".into(),
             display_name: None,
             played_ms: 0,
@@ -583,5 +739,111 @@ mod tests {
         assert_eq!(seven_segment_mask(b'1'), 0x06);
         assert_eq!(seven_segment_mask(b'8'), 0x7F);
         assert_eq!(seven_segment_mask(b':'), 0);
+    }
+
+    fn sample(exe: &str, ms: u64) -> Store {
+        Store { games: vec![Game { exe: exe.into(), played_ms: ms,
+            daily: BTreeMap::from([("2026-12-18".into(), ms)]), ..Default::default() }], window: None }
+    }
+
+    #[test]
+    fn mapped_drive_requires_complete_suffix_and_two_components() {
+        let p = r"D:\Oyunlar\X\x.exe";
+        assert!(mapped_path(p, "/media/u/Disk/oyunlar/x/X.EXE"));
+        assert!(mapped_path("/mnt/x/a.exe", "D:/X/a.exe"));
+        assert!(!mapped_path(p, "/mnt/other/X/x.exe"));
+        assert!(!mapped_path(p, "/mnt/fooOyunlar/X/x.exe"));
+        assert!(!mapped_path("C:/a.exe", "/mnt/a.exe"));
+        assert!(!mapped_path("C:/x/a.exe", "D:/x/a.exe"));
+        assert!(!same_path("/x/A", "/x/a"));
+        assert!(same_path("D:/oyunlar/x/x.exe", p));
+        let mut s = sample(p, 100);
+        s.games.push(Game { exe: "C:/other/x.exe".into(), ..Default::default() });
+        assert_eq!(s.path_candidate("/mnt/other/x.exe"), Some(1));
+        assert_eq!(s.path_candidate("/elsewhere/x.exe"), Some(0));
+        assert_eq!(s.find_game(&sample("/elsewhere/x.exe", 0).games[0]), None);
+    }
+
+    #[test]
+    fn legacy_040_reader_ignores_extra_paths_and_shared_fields() {
+        #[derive(Deserialize)]
+        struct OldStore { games: Vec<OldGame>, window: Option<WindowRect> }
+        #[derive(Deserialize)]
+        struct OldGame {
+            exe: String, display_name: Option<String>, played_ms: u64,
+            #[serde(default)] daily: BTreeMap<String, u64>,
+            hltb: Option<Link>, custom_icon: Option<String>,
+        }
+        let mut s = sample("D:/game/x.exe", 123);
+        assert!(!serde_json::to_string(&s).unwrap().contains("paths"));
+        s.games[0].add_path("/mnt/game/x.exe");
+        let mut json = serde_json::to_value(&s).unwrap();
+        json["shared_id"] = serde_json::json!("id");
+        json["receipts"] = serde_json::json!({"pc": "nonce"});
+        let old: OldStore = serde_json::from_value(json).unwrap();
+        let g = &old.games[0];
+        assert!(old.window.is_none() && g.display_name.is_none() && g.hltb.is_none() && g.custom_icon.is_none());
+        assert_eq!(g.exe, "D:/game/x.exe");
+        assert_eq!(g.played_ms, 123);
+        assert_eq!(g.daily, s.games[0].daily);
+    }
+
+    fn link(record_id: u64, confirmed: u64, target: u64, ms: u64) -> Link {
+        Link { record_id, user_id: 1, game_id: 10, base_seconds: target, local_at_link_ms: ms,
+            confirmed_seconds: confirmed, pending_seconds: None, cover_image: None }
+    }
+
+    #[test]
+    fn independent_histories_sum_once_and_reanchor_hltb() {
+        let mut a = sample("/mnt/d/Games/A.exe", 3000);
+        let mut b = sample("D:/games/a.exe", 5000);
+        a.games[0].hltb = Some(link(7, 120, 120, 3000));
+        b.games[0].hltb = Some(link(7, 105, 130, 5000));
+        a.games[0].add_path("/alt/start");
+        let (s, stats) = merge(None, &a, &b);
+        assert_eq!((stats.matched, stats.added), (1, 0));
+        let g = &s.games[0];
+        assert_eq!(g.exe, b.games[0].exe);
+        assert_eq!(g.paths, ["/mnt/d/Games/A.exe","/alt/start"]);
+        assert_eq!(g.played_ms, 8000);
+        assert_eq!(g.daily["2026-12-18"], 8000);
+        let l = g.hltb.as_ref().unwrap();
+        assert_eq!((l.confirmed_seconds, l.target(8000), l.target(10000)), (120, 145, 147));
+        assert_eq!(merge(Some(&s), &s, &s).0.games[0].played_ms, 8000);
+        b.games[0].hltb.as_mut().unwrap().record_id = 42;
+        let (s, stats) = merge(None, &a, &b);
+        assert_eq!(stats.conflicts, ["a.exe"]);
+        assert_eq!(s.games[0].hltb.as_ref().unwrap().record_id, 42);
+    }
+
+    #[test]
+    fn external_save_applies_signed_delta_per_game_and_day_and_keeps_live_session() {
+        let mut base = sample("a", 5000);
+        base.games[0].hltb = Some(link(7, 10, 10, 5000));
+        let mut local = base.clone();
+        let mut disk = base.clone();
+        let g = &mut local.games[0];
+        g.running = true;
+        g.observe(true, 2000, 1000, LocalDay::from_ymd(2026, 12, 19));
+        g.hltb.as_mut().unwrap().pending_seconds = Some(12);
+        let d = &mut disk.games[0];
+        d.played_ms = 11000;
+        d.daily.insert("2026-12-19".into(), 6000);
+        d.display_name = Some("Yeni".into());
+        d.hltb.as_mut().unwrap().confirm_sync(16);
+        disk.games.push(Game { exe: "b".into(), ..Default::default() });
+        let (out, _) = merge(Some(&base), &local, &disk);
+        let g = &out.games[0];
+        assert_eq!(out.games.len(), 2);
+        assert_eq!(g.name(),"Yeni");
+        assert_eq!((g.running, g.session_ms, g.unverified_ms), (true, 2000, 1000));
+        assert_eq!((g.played_ms, g.daily["2026-12-19"]), (13000, 8000));
+        let l = g.hltb.as_ref().unwrap();
+        assert_eq!((l.confirmed_seconds, l.pending_seconds, l.target(g.played_ms)), (16, None, 18));
+        local.games[0].subtract_ms(7000);
+        let out = merge(Some(&base), &local, &disk).0;
+        assert_eq!(out.games[0].played_ms, 6000);
+        assert!(!out.games[0].daily.contains_key("2026-12-18"));
+        assert_eq!(out.games[0].daily["2026-12-19"], 6000);
     }
 }

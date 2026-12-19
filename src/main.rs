@@ -1,8 +1,10 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-#[cfg(any(windows, test, feature = "check-win"))]
+#[cfg(any(windows, target_os = "linux", test, feature = "check-win"))]
 mod model;
-#[cfg(any(windows, test, feature = "check-win"))]
+#[cfg(any(windows, target_os = "linux", feature = "check-win"))]
+mod storage;
+#[cfg(any(windows, target_os = "linux", test, feature = "check-win"))]
 mod hltb;
 #[cfg(any(windows, feature = "check-win"))]
 mod windows;
@@ -12,7 +14,17 @@ fn main() {
     windows::run();
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[cfg(target_os = "linux")]
+fn main() {
+    #[cfg(feature = "check-win")]
+    let _ = windows::run as fn();
+    linux::run();
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn main() {
     #[cfg(feature = "check-win")]
     let _ = windows::run as fn();
@@ -20,6 +32,6 @@ fn main() {
 }
 
 // Exercise the same geometry without linking Win32 on the host.
-#[cfg(all(test, not(any(windows, feature = "check-win"))))]
+#[cfg(any(target_os = "linux", all(test, not(any(windows, feature = "check-win")))))]
 #[path = "windows/gfx/layout.rs"]
 mod layout;

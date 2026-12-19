@@ -342,8 +342,8 @@ pub fn save_cover_thumbnail(bytes: &[u8], dest_path: &Path) -> Result<(), String
             return Err("PNG kodlayıcı bulunamadı.".into());
         }
     };
-    if let Some(parent) = dest_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Kapak klasörü oluşturulamadı: {e}"))?;
+    if let Some(parent) = dest_path.parent().filter(|p| !p.is_dir()) {
+        fs::create_dir(parent).map_err(|e| format!("Kapak klasörü oluşturulamadı: {e}"))?;
     }
     let tmp = dest_path.with_extension("png.tmp");
     let saved = unsafe {
@@ -941,7 +941,7 @@ fn load_cover_asset(dir: &Path, game: &Game) -> CoverAsset {
             }
         }
     }
-    if let Some(icon) = extract_exe_icon(&game.exe) {
+    if let Some(icon) = game.locations().filter(|p| model::windows_path(p)).find_map(extract_exe_icon) {
         return CoverAsset::Icon(icon);
     }
     CoverAsset::Fallback

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Oyun Saat
+Comment=Oyun sürelerini takip et ve HowLongToBeat ile eşitle
+Exec=/usr/bin/oyun-saat
+Icon=io.github.ssahisn7.OyunSaat
+Terminal=false
+Categories=Game;
+StartupNotify=true

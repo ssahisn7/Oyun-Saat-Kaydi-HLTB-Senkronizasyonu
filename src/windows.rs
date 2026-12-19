@@ -80,6 +80,8 @@ const RESET_ICON: usize = 111;
 const PAUSE: usize = 112;
 const SUBTRACT_TIME: usize = 113;
 const REFRESH_HLTB: usize = 114;
+const SHARE: usize = 115;
+const UNSHARE: usize = 116;
 const LIST_ID: usize = 200;
 const WINDOW_STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 const BUTTONS: [(usize, &str); 9] = [
@@ -101,6 +103,7 @@ thread_local! {
 
 struct App {
     store: Store,
+    storage: crate::storage::Storage,
     dir: PathBuf,
     window: HWND,
     list: HWND,
@@ -290,14 +293,10 @@ fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
 impl App {
     fn open() -> io::Result<Self> {
         let dir = data_dir()?;
-        let store = match fs::read(dir.join("games.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Store::default(),
-            Err(error) => return Err(error),
-        };
+        let (storage, store) = crate::storage::Storage::open(&dir, replace, awake_ms())?;
         let now = awake_ms();
         Ok(Self {
-            store, dir, window: null_mut(), list: null_mut(), reset_btn: null_mut(), pause_btn: null_mut(),
+            store, storage, dir, window: null_mut(), list: null_mut(), reset_btn: null_mut(), pause_btn: null_mut(),
             started: now, saved: now, retry_at: 0, send_after: now + SEND_DELAY_MS,
             input_reader: InputReader::default(), input: model::InputActivity::default(), paused: false,
             week_hover: None, week_pinned: None,
@@ -309,8 +308,16 @@ impl App {
     }
 
     fn save(&mut self) -> io::Result<()> {
-        if self.dirty {
-            replace(&self.dir.join("games.json"), &serde_json::to_vec(&self.store)?)?;
+        if self.dirty || self.storage.due(awake_ms()) {
+            let offline = self.storage.offline;
+            self.storage.save(&mut self.store,awake_ms())?;
+            if offline != self.storage.offline {
+                unsafe { SetWindowTextW(self.window, wide(&self.storage.title(TITLE)).as_ptr()); }
+            }
+            if std::mem::take(&mut self.storage.invalidate_images) {
+                self.cover_attempted.clear();
+                if let Some(ui) = &mut self.ui { ui.clear_covers() }
+            }
             self.dirty = false;
             self.saved = awake_ms();
         }
@@ -457,7 +464,7 @@ impl App {
     }
 
     fn start_next_cover_fetch(&mut self) {
-        if self.cover_rx.is_some()
+        if self.storage.offline || self.cover_rx.is_some()
             || self.window.is_null()
             || unsafe { IsWindowVisible(self.window) } == 0
         {
@@ -468,7 +475,7 @@ impl App {
             if link.game_id == 0 || self.cover_attempted.contains(&link.game_id) {
                 return None;
             }
-            let cached = self.dir.join("covers").join(format!("{}.png", link.game_id));
+            let cached = self.storage.assets().join("covers").join(format!("{}.png", link.game_id));
             if cached.is_file() {
                 return None;
             }
@@ -479,12 +486,13 @@ impl App {
 
         self.cover_attempted.insert(game_id);
         let dir = self.dir.clone();
+        let assets = self.storage.assets().to_owned();
         let hwnd_val = self.window as usize;
         let (sender, receiver) = mpsc::channel();
         let worker = std::thread::Builder::new().name("hltb-cover".into()).spawn(move || {
             let result = match network::fetch_cover(&dir, game_id, record_id, known_url.as_deref()) {
                 Ok((bytes, url)) => {
-                    let dest = dir.join("covers").join(format!("{game_id}.png"));
+                    let dest = assets.join("covers").join(format!("{game_id}.png"));
                     let saved = gfx::save_cover_thumbnail(&bytes, &dest).is_ok();
                     CoverFetchResult {
                         game_id,
@@ -677,6 +685,10 @@ impl App {
             if force { self.activity = "HowLongToBeat oturumu kapalı. Önce hesabına giriş yap.".into(); }
             return;
         }
+        if self.storage.active() {
+            self.dirty = true;
+            if !self.save_and_report() { return }
+        }
         let mut jobs = Vec::new();
         for game in &mut self.store.games {
             let Some(link) = game.hltb.as_mut() else { continue; };
@@ -724,7 +736,8 @@ fn running_games(games: &[Game]) -> io::Result<HashSet<usize>> {
     if snapshot == INVALID_HANDLE_VALUE { return Err(io::Error::last_os_error()); }
     let snapshot = Handle(snapshot);
     let mut row = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..unsafe { zeroed() } };
-    let names: Vec<_> = games.iter().map(|game| game.file_name().encode_utf16().collect::<Vec<_>>()).collect();
+    let names: Vec<_> = games.iter().flat_map(Game::locations).filter(|p| model::windows_path(p))
+        .map(|p| p.rsplit(['/', '\\']).next().unwrap_or_default().encode_utf16().collect::<Vec<_>>()).collect();
     let mut found = HashSet::new();
     let mut path = [0_u16; 32768];
     let mut available = unsafe { Process32FirstW(snapshot.0, &mut row) };
@@ -739,8 +752,10 @@ fn running_games(games: &[Game]) -> io::Result<HashSet<usize>> {
                 let mut length = path.len() as u32;
                 if unsafe { QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut length) } != 0 {
                     for (index, game) in games.iter().enumerate() {
-                        let exe = wide(&game.exe);
-                        if ord_eq(&path[..length as usize], &exe[..exe.len() - 1]) {
+                        if game.locations().filter(|p| model::windows_path(p)).any(|p| {
+                            let exe = wide(&p.replace('/', "\\"));
+                            ord_eq(&path[..length as usize], &exe[..exe.len() - 1])
+                        }) {
                             found.insert(index);
                         }
                     }
@@ -767,31 +782,41 @@ fn add_game(window: HWND) {
         return info(window, "Oyunun .exe dosyasını seç.");
     }
     let exe = wide(path);
-    app(|app| {
-        if app.store.games.iter().any(|game| {
-            let previous = wide(&game.exe);
-            ord_eq(&previous[..previous.len() - 1], &exe[..exe.len() - 1])
-        }) {
-            app.activity = "Bu oyun zaten listede.".into();
-        } else {
-            app.store.games.push(Game {
-                exe: path.into(),
-                display_name: None,
-                played_ms: 0,
-                daily: Default::default(),
-                hltb: None,
-                custom_icon: None,
-                running: false,
-                session_ms: 0,
-                unverified_ms: 0,
-            });
-            app.dirty = true;
-            app.activity = "Oyun eklendi. Mevcut kısayolundan açabilirsin.".into();
-            app.save_and_report();
-            app.sync_list_count();
-            let last = app.store.games.len().saturating_sub(1);
-            unsafe { SendMessageW(app.list, LB_SETCURSEL, last, 0); }
+    if app(|a| a.store.games.iter().any(|g| g.locations().any(|p| {
+        let previous = wide(p);
+        model::same_path(p, path) || ord_eq(&previous[..previous.len()-1], &exe[..exe.len()-1])
+    }))) == Some(true) {
+        app(|a| { a.activity = "Bu oyun zaten listede.".into(); a.refresh() });
+        return;
+    }
+    let candidate = app(|a| a.store.path_candidate(path).map(|i| (i, a.store.games[i].name().to_owned()))).flatten();
+    if let Some((index, name)) = candidate {
+        let question = format!("Bu dosya {name} oyununun Windows yolu olarak eklensin mi?");
+        match unsafe { MessageBoxW(window, wide(&question).as_ptr(), wide(TITLE).as_ptr(), MB_YESNOCANCEL | MB_DEFBUTTON3) } {
+            IDYES => {
+                app(|a| {
+                    a.store.games[index].add_path(path);
+                    a.dirty = true;
+                    a.activity = "Windows yolu eklendi.".into();
+                    a.save_and_report();
+                    if let Some(ui) = &mut a.ui { ui.clear_covers() }
+                    unsafe { SendMessageW(a.list, LB_SETCURSEL, index, 0); }
+                    a.refresh();
+                });
+                return
+            }
+            IDNO => (),
+            _ => return,
         }
+    }
+    app(|app| {
+        app.store.games.push(Game { exe: path.into(), ..Default::default() });
+        app.dirty = true;
+        app.activity = "Oyun eklendi. Mevcut kısayolundan açabilirsin.".into();
+        app.save_and_report();
+        app.sync_list_count();
+        let last = app.store.games.len().saturating_sub(1);
+        unsafe { SendMessageW(app.list, LB_SETCURSEL, last, 0); }
         app.refresh();
     });
 }
@@ -808,7 +833,7 @@ fn cleanup_unused_icon(dir: &Path, games: &[Game], old_name: Option<String>) {
 }
 
 fn pick_custom_icon(window: HWND) {
-    let Some((index, dir)) = app(|app| app.selected().map(|i| (i, app.dir.clone()))).flatten() else {
+    let Some((index, dir)) = app(|app| app.selected().map(|i| (i, app.storage.assets().to_owned()))).flatten() else {
         return info(window, "Simge seçmek için listeden bir oyun seç.");
     };
     let Some(path) = choose_file(window, "PNG görseli\0*.png\0") else { return; };
@@ -830,7 +855,7 @@ fn pick_custom_icon(window: HWND) {
         return info(window, "PNG görseli çözülemedi.");
     }
     let icons_dir = dir.join("icons");
-    if let Err(error) = fs::create_dir_all(&icons_dir) {
+    if let Err(error) = fs::create_dir(&icons_dir).or_else(|e| if icons_dir.is_dir() {Ok(())} else {Err(e)}) {
         return info(window, &format!("Simge klasörü oluşturulamadı. {error}"));
     }
     let stamp = SystemTime::now()
@@ -844,7 +869,7 @@ fn pick_custom_icon(window: HWND) {
     app(|app| {
         if index < app.store.games.len() {
             let old = app.store.games[index].custom_icon.replace(filename);
-            cleanup_unused_icon(&app.dir, &app.store.games, old);
+            if !app.storage.active() { cleanup_unused_icon(&app.dir, &app.store.games, old); }
             app.dirty = true;
             app.activity = "Özel oyun simgesi kaydedildi.".into();
             if let Some(ui) = &mut app.ui {
@@ -866,7 +891,7 @@ fn reset_custom_icon(window: HWND) {
     }
     app(|app| {
         let old = app.store.games[index].custom_icon.take();
-        cleanup_unused_icon(&app.dir, &app.store.games, old);
+        if !app.storage.active() { cleanup_unused_icon(&app.dir, &app.store.games, old); }
         app.dirty = true;
         app.activity = "Varsayılan kapak geri yüklendi.".into();
         if let Some(ui) = &mut app.ui {
@@ -1178,6 +1203,52 @@ fn show(window: HWND) {
     app(|app| app.refresh());
 }
 
+fn choose_folder(window: HWND) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, CoTaskMemFree, COINIT_APARTMENTTHREADED };
+    let title = wide("Ortak kayıt klasörü");
+    let mut display = [0u16;260];
+    let mut path = [0u16;32768];
+    unsafe {
+        let initialized = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let item = SHBrowseForFolderW(&BROWSEINFOW {
+            hwndOwner: window, pszDisplayName: display.as_mut_ptr(), lpszTitle: title.as_ptr(),
+            ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX, ..Default::default()
+        });
+        let ok = !item.is_null() && SHGetPathFromIDListEx(item, path.as_mut_ptr(), path.len() as u32, GPFIDL_DEFAULT) != 0;
+        CoTaskMemFree(item.cast());
+        if initialized >= 0 { CoUninitialize(); }
+        ok.then(|| path_from_wide(&path))
+    }
+}
+
+fn sharing(window: HWND, enable: bool) {
+    if app(|a| a.sync.is_some() || a.linking.is_some()) == Some(true) {
+        return info(window,"HowLongToBeat işleminin bitmesini bekle.");
+    }
+    let plan = if enable {
+        let Some(dir) = choose_folder(window) else { return };
+        let plan = match app(|a| a.storage.plan(&a.store, dir)) {
+            Some(Ok(plan)) => plan,
+            Some(Err(e)) => return info(window, &format!("Klasör açılamadı. {e}")),
+            None => return,
+        };
+        if unsafe { MessageBoxW(window, wide(&plan.question).as_ptr(), wide(TITLE).as_ptr(), MB_YESNO | MB_DEFBUTTON2) } != IDYES { return }
+        Some(plan)
+    } else { None };
+    let result = app(|a| -> io::Result<()> {
+        a.save()?;
+        if let Some(plan) = plan { a.storage.enable(&mut a.store, plan)?; }
+        else { a.storage.disable(&mut a.store)? }
+        a.cover_attempted.clear();
+        if let Some(ui) = &mut a.ui { ui.clear_covers() }
+        a.activity = "Kayıt klasörü güncellendi.".into();
+        unsafe { SetWindowTextW(window, wide(&a.storage.title(TITLE)).as_ptr()); }
+        a.refresh();
+        Ok(())
+    });
+    if let Some(Err(e)) = result { info(window, &format!("Ortak kayıt ayarı değiştirilemedi. {e}")); }
+}
+
 fn menu(window: HWND) {
     let Some((pause_label, has_running)) = app(|app| (app.pause_label(), app.any_running())) else { return; };
     unsafe {
@@ -1186,8 +1257,10 @@ fn menu(window: HWND) {
         for (id, text) in [
             (OPEN, "Oyun Saat'i aç"), (PAUSE, pause_label), (SYNC, "HLTB'ye gönder"),
             (STARTUP, "Windows ile başlatmayı değiştir"),
+            (SHARE, "Ortak kayıt klasörü…"), (UNSHARE, "Ortak kaydı kapat"),
             (LINK_HAR, "Seçili oyunu HAR dosyasıyla bağla"), (QUIT, "Çıkış")
         ] {
+            if id == UNSHARE && app(|a| a.storage.active()) != Some(true) { continue }
             let flags = MF_STRING | if id == PAUSE && !has_running { MF_GRAYED } else { 0 };
             AppendMenuW(popup, flags, id, wide(text).as_ptr());
         }
@@ -1334,6 +1407,7 @@ fn command(window: HWND, id: usize) {
                 app.refresh();
             });
         }
+        SHARE | UNSHARE => sharing(window, id==SHARE),
         STARTUP => toggle_startup(window),
         SITE => unsafe {
             ShellExecuteW(window, wide("open").as_ptr(), wide("https://howlongtobeat.com/").as_ptr(),
@@ -1519,7 +1593,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                             let selected = app.selected() == Some(idx);
                             app.ensure_ui();
                             if let (Some(ui), Some(game)) = (&mut app.ui, app.store.games.get(idx)) {
-                                ui.draw_list_item(dis, &app.dir, game, selected);
+                                ui.draw_list_item(dis, app.storage.assets(), game, selected);
                             }
                         }
                     });
@@ -1669,7 +1743,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                 let save_now = app.sample(now);
                 app.finish_sync();
                 app.finish_cover_fetch();
-                if save_now || now.saturating_sub(app.saved) >= CHECKPOINT_MS {
+                if app.storage.due(now) || save_now || now.saturating_sub(app.saved) >= CHECKPOINT_MS {
                     app.save_and_report();
                 }
                 let linked = match app.linking.as_ref().filter(|_| available).map(Receiver::try_recv) {
@@ -1825,6 +1899,8 @@ pub fn run() {
         Err(error) => return info(null_mut(), &format!("Oyun Saat verileri açılamadı. {error}")),
     };
     let rect = startup_rect(state.store.window);
+    let title = wide(&state.storage.title(TITLE));
+    let warn = state.storage.offline;
     APP.with(|app| *app.borrow_mut() = Some(state));
     TASKBAR_CREATED.get_or_init(|| unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) });
     let class = wide(CLASS);
@@ -1840,13 +1916,14 @@ pub fn run() {
         ..unsafe { zeroed() }
     };
     if unsafe { RegisterClassExW(&definition) } == 0 { return info(null_mut(), "Pencere kaydedilemedi."); }
-    let window = unsafe { CreateWindowExW(0, class.as_ptr(), wide(TITLE).as_ptr(),
+    let window = unsafe { CreateWindowExW(0, class.as_ptr(), title.as_ptr(),
         WINDOW_STYLE, rect.x, rect.y, rect.w, rect.h, null_mut(), null_mut(), instance, null()) };
     if window.is_null() { return info(null_mut(), "Pencere oluşturulamadı."); }
     let in_tray = tray(window, NIM_ADD);
     if !std::env::args_os().any(|arg| arg == "--tray") || !in_tray {
         show(window);
     }
+    if warn { info(window,crate::storage::WARNING) }
     let mut message: MSG = unsafe { zeroed() };
     while unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0 {
         unsafe {

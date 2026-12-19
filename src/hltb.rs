@@ -109,7 +109,7 @@ pub fn session_cookie<'a>(cookies: impl IntoIterator<Item = (&'a str, &'a str)>)
     Ok(cookie)
 }
 
-#[cfg(any(windows, test, feature = "check-win"))]
+#[cfg(any(windows, target_os = "linux", test, feature = "check-win"))]
 pub fn webview_cookie(data: &str) -> Result<String, &'static str> {
     let data: Value = serde_json::from_str(data).map_err(|_| "HowLongToBeat oturumu okunamadı.")?;
     let cookies = data["cookies"].as_array().ok_or("HowLongToBeat oturumu bulunamadı.")?;
@@ -121,7 +121,7 @@ pub fn webview_cookie(data: &str) -> Result<String, &'static str> {
     }))
 }
 
-#[cfg(any(windows, test, feature = "check-win"))]
+#[cfg(any(windows, target_os = "linux", test, feature = "check-win"))]
 pub fn restore_cookie_params(header: &str) -> Result<Value, &'static str> {
     let header = session_cookie(header.split(';').filter_map(|pair| pair.trim().split_once('=')))?;
     let cookies = header.split("; ").filter_map(|cookie| {
