@@ -4,7 +4,9 @@ Oyun Saat, Windows’ta oyun sürelerini arka planda kaydeder. Bunun asıl amac�
 
 v0.4.0’da pencere açıkken 2,5–2,8 MB, tepsiye küçültülünce (oyun takip ederken de) 2,1–2,4 MB RAM kullanıldığı ölçüldü.
 
-**[Windows için v0.4.0 sürümünü indir](https://github.com/ssahisn7/Oyun-Saat-Kaydi-HLTB-Senkronizasyonu/releases/download/v0.4.0/OyunSaat-0.4.0-windows-x64.zip)**
+**[Windows için v0.4.2 sürümünü indir](https://github.com/ssahisn7/Oyun-Saat-Kaydi-HLTB-Senkronizasyonu/releases/download/v0.4.2/OyunSaat-0.4.2-windows-x64.zip)**
+
+**[Ubuntu için v0.4.2 sürümünü indir (.deb)](https://github.com/ssahisn7/Oyun-Saat-Kaydi-HLTB-Senkronizasyonu/releases/download/v0.4.2/oyun-saat_0.4.2_amd64.deb)** — `sudo apt install ./oyun-saat_0.4.2_amd64.deb` ile kur.
 
 ZIP’i bir klasöre çıkar, `OyunSaat.exe` ile `WebView2Loader.dll` aynı klasörde kalsın.
 
