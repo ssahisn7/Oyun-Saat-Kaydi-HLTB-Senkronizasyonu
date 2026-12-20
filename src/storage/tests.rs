@@ -349,3 +349,16 @@ fn new_offline_target_keeps_its_exe_after_merging_a_shared_game() {
     assert_eq!(m.games[0].locations().count(), 3);
     check(&f.shared, 5000);
 }
+
+#[test]
+fn update_settings_survive_old_json_and_sharing() {
+    let f=Fixture::new();
+    let (mut s,mut m)=open(&f.a);
+    assert!(s.auto_update_check());
+    s.toggle_update_check().unwrap(); s.mark_update_notified("0.4.3").unwrap();
+    let plan=s.plan(&m,f.shared.clone()).unwrap(); s.enable(&mut m,plan).unwrap();
+    assert!(!s.auto_update_check());
+    s.disable(&mut m).unwrap();
+    let (s,_)=open(&f.a);
+    assert!(!s.auto_update_check()); assert_eq!(s.update_notified(),"0.4.3");
+}

@@ -2,6 +2,7 @@ mod browser;
 mod dialog;
 mod gfx;
 mod network;
+mod updater;
 
 use crate::{hltb, model::{self, Game, Link, Store, WindowRect}};
 use std::cell::RefCell;
@@ -44,23 +45,7 @@ const INSTANCE_VERSION: u32 = WM_APP + 40;
 /// 0.3.4–0.3.7 answered 3004–3007; every new number is larger than those.
 const INSTANCE_GENERATION: usize = version_number(env!("APP_VERSION"));
 
-const fn version_number(version: &str) -> usize {
-    let bytes = version.as_bytes();
-    let (mut parts, mut current, mut index) = ([0_usize; 4], 0, 0);
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte == b'.' {
-            current += 1;
-            if current == 4 { break; }
-        } else if byte.is_ascii_digit() {
-            parts[current] = parts[current] * 10 + (byte - b'0') as usize;
-        } else {
-            break;
-        }
-        index += 1;
-    }
-    parts[0] * 10_000_000 + parts[1] * 10_000 + parts[2] * 10 + parts[3]
-}
+use crate::update::version_number;
 
 // Checked at compile time: new versions must outrank every released generation (≤ 3007).
 const _: () = assert!(version_number("0.3.7") == 30_070 && version_number("0.3.7.1") == 30_071
@@ -105,6 +90,7 @@ thread_local! {
 }
 
 struct App {
+    updates: crate::update::State,
     store: Store,
     storage: crate::storage::Storage,
     dir: PathBuf,
@@ -306,7 +292,7 @@ impl App {
             notices: Vec::new(), sync_auto: false, sync_error: None, quit_after_sync: false,
             dirty: false, sizing: false,
             activity: "Takip açık".into(), sync: None, linking: None,
-            ui: None, cover_rx: None, cover_attempted: HashSet::new(),
+            updates: crate::update::State::new(awake_ms()), ui: None, cover_rx: None, cover_attempted: HashSet::new(),
         })
     }
 
@@ -676,7 +662,7 @@ impl App {
     }
 
     fn start_sync(&mut self, now: u64, force: bool) {
-        if self.sync.is_some() || self.linking.is_some() {
+        if self.updates.installing || self.sync.is_some() || self.linking.is_some() {
             return;
         }
         if !force && (now < self.retry_at || now < self.send_after || self.any_running()) {
@@ -1293,6 +1279,14 @@ fn sharing(window: HWND, enable: bool) {
     if let Some(Err(e)) = result { info(window, &format!("Ortak kayıt ayarı değiştirilemedi. {e}")); }
 }
 
+unsafe fn update_menu(popup: HMENU) {
+    AppendMenuW(popup,MF_STRING,120,wide("Güncellemeleri denetle").as_ptr());
+    AppendMenuW(popup,MF_STRING | if app(|a| a.storage.auto_update_check())==Some(true) { MF_CHECKED } else { 0 },121,wide("Otomatik güncelleme denetimi").as_ptr());
+    if let Some(v)=app(|a| a.updates.ready.as_ref().map(|r| r.manifest.version.clone())).flatten() {
+        AppendMenuW(popup,MF_STRING,122,wide(&format!("Güncelle ({v})")).as_ptr());
+    }
+}
+
 fn menu(window: HWND) {
     let Some((pause_label, has_running)) = app(|app| (app.pause_label(), app.any_running())) else { return; };
     unsafe {
@@ -1305,6 +1299,7 @@ fn menu(window: HWND) {
             (LINK_HAR, "Seçili oyunu HAR dosyasıyla bağla"), (QUIT, "Çıkış")
         ] {
             if id == UNSHARE && app(|a| a.storage.active()) != Some(true) { continue }
+            if id == QUIT { update_menu(popup); }
             let flags = MF_STRING | if id == PAUSE && !has_running { MF_GRAYED } else { 0 };
             AppendMenuW(popup, flags, id, wide(text).as_ptr());
         }
@@ -1427,7 +1422,11 @@ fn quit(window: HWND) {
 }
 
 fn command(window: HWND, id: usize) {
+    if id != OPEN && app(|a| a.updates.installing)==Some(true) { info(window,"Güncelleme işleminin bitmesini bekle."); return }
     match id {
+        120 => updater::check(window),
+        121 => { if let Some(Err(e))=app(|a| a.storage.toggle_update_check()) { info(window,&format!("Ayar kaydedilemedi. {e}")); } },
+        122 => updater::start(window),
         OPEN => show(window),
         ADD | ADD_PATH => add_game(window, id == ADD_PATH),
         MERGE_GAME => merge_game(window),
@@ -1791,6 +1790,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             0
         }
         WM_TIMER => {
+            updater::poll(window);
             let visible = unsafe { IsWindowVisible(window) } != 0;
             let available = unsafe { IsWindowEnabled(window) } != 0;
             let linked = app(|app| {
@@ -1934,6 +1934,7 @@ fn resolve_running_instance() -> bool {
 }
 
 pub fn run() {
+    updater::startup();
     let Ok((mutex, existing)) = instance_lock() else {
         return info(null_mut(), "Oyun Saat başlatılamadı.");
     };

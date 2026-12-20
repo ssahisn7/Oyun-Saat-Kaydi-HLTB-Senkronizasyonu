@@ -200,19 +200,30 @@ pub fn has_cookie(dir: &Path) -> bool {
     dir.join(SESSION_FILE).is_file()
 }
 
-fn get_bytes(path: &str, cookie: Option<&str>, accept: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+fn get_bytes(path: &str, cookie: Option<&str>, accept: &str, limit: usize) -> Result<Vec<u8>,String> {
+    download(HOST,false,path,cookie,accept,limit)
+}
+pub fn update_get(url: &str, limit: usize) -> Result<Vec<u8>,String> {
+    let address = url.strip_prefix("https://").ok_or("Güncelleme adresi geçersiz.")?;
+    let (host,path) = address.split_once('/').ok_or("Güncelleme adresi geçersiz.")?;
+    if !["github.com","api.github.com"].contains(&host) { return Err("Güncelleme adresi geçersiz.".into()) }
+    let accept = if host == "api.github.com" { "application/vnd.github+json" } else { "application/octet-stream" };
+    download(host,true,&format!("/{path}"),None,accept,limit)
+        .map_err(|e| e.replace("HowLongToBeat", "Güncelleme").replace("Kapak görseli", "Güncelleme yanıtı"))
+}
+fn download(host: &str, redirects: bool, path: &str, cookie: Option<&str>, accept: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     let session = Http::new(unsafe {
-        WinHttpOpen(wide("Oyun Saat/0.3").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0)
+        WinHttpOpen(wide("Oyun Saat").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0)
     })?;
     if unsafe { WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 8000) } == 0 {
         return Err("Ağ zaman aşımı ayarlanamadı.".into());
     }
-    let connection = Http::new(unsafe { WinHttpConnect(session.0, wide(HOST).as_ptr(), 443, 0) })?;
+    let connection = Http::new(unsafe { WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0) })?;
     let request = Http::new(unsafe {
         WinHttpOpenRequest(connection.0, wide("GET").as_ptr(), wide(path).as_ptr(),
             null(), null(), null(), WINHTTP_FLAG_SECURE)
     })?;
-    let flags = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
+    let flags = if redirects { WINHTTP_DISABLE_COOKIES } else { WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES };
     if unsafe { WinHttpSetOption(request.0, WINHTTP_OPTION_DISABLE_FEATURE,
         (&flags as *const u32).cast(), size_of::<u32>() as u32) } == 0
     {

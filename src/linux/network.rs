@@ -17,6 +17,8 @@ unsafe extern "C" {
     fn soup_session_set_user_agent(session: Object, agent: *const c_char);
     fn soup_message_new(method: *const c_char, url: *const c_char) -> Object;
     fn soup_message_add_flags(message: Object, flags: u32);
+    fn soup_message_get_response_headers(message: Object) -> *mut std::ffi::c_void;
+    fn soup_message_headers_get_one(headers: *mut std::ffi::c_void, name: *const c_char) -> *const c_char;
     fn soup_message_get_request_headers(message: Object) -> *mut std::ffi::c_void;
     fn soup_message_headers_replace(headers: *mut std::ffi::c_void,
         name: *const c_char, value: *const c_char);
@@ -115,7 +117,12 @@ fn new_session(cover: bool) -> glib::Object {
 
 fn request(session: &glib::Object, method: &str, path: &str,
     headers: &[(&str, &str)], body: &[u8], limit: usize) -> Result<Vec<u8>, String> {
-    let url = CString::new(format!("{SITE}{path}")).map_err(|_| "Geçersiz adres.")?;
+    request_redirect(session,method,path,headers,body,limit,0)
+}
+fn request_redirect(session: &glib::Object, method: &str, path: &str,
+    headers: &[(&str,&str)], body: &[u8], limit: usize, redirects: u8) -> Result<Vec<u8>,String> {
+    let external = path.starts_with("https://");
+    let url = CString::new(if external { path.to_string() } else { format!("{SITE}{path}") }).map_err(|_| "Geçersiz adres.")?;
     let method = CString::new(method).map_err(|_| "Geçersiz yöntem.")?;
     // Soup takes copies of the headers and a reference to GBytes. Keep
     // session and message alive until the returned stream has been drained.
@@ -156,6 +163,15 @@ fn request(session: &glib::Object, method: &str, path: &str,
         let stream: gio::InputStream = from_glib_full(input);
         (stream, soup_message_get_status(raw), message)
     };
+    if external && (300..=399).contains(&status) {
+        if redirects>=8 { return Err("Çok fazla güncelleme yönlendirmesi.".into()) }
+        let location = unsafe { soup_message_headers_get_one(soup_message_get_response_headers(_message.as_ptr()),c"Location".as_ptr()) };
+        if location.is_null() { return Err("Güncelleme yönlendirmesi geçersiz.".into()) }
+        let location=unsafe { std::ffi::CStr::from_ptr(location) }.to_string_lossy().into_owned();
+        if !location.starts_with("https://") { return Err("Güncelleme yönlendirmesi güvenli değil.".into()) }
+        drop(stream); drop(_message);
+        return request_redirect(session,method.to_str().map_err(|_| "Geçersiz yöntem.")?,&location,headers,body,limit,redirects+1)
+    }
     match status {
         200..=299 => (),
         401 | 403 => return Err("HowLongToBeat oturumu kabul edilmedi. Bağlantıyı yenile.".into()),
@@ -320,4 +336,14 @@ pub fn fetch_cover(dir: &Path, game_id: u64, record_id: u64,
     let path = hltb::cover_path(&cover_url).ok_or("Kapak adresi geçersiz.")?;
     let bytes = get_bytes(path, None, "image/jpeg, image/png, image/*;q=0.8", MAX_COVER_RESPONSE)?;
     Ok((bytes, cover_url))
+}
+
+// No cookies are attached; redirects are followed only over HTTPS.
+pub fn update_get(url: &str, limit: usize) -> Result<Vec<u8>,String> {
+    if !url.starts_with("https://") { return Err("Güncelleme adresi geçersiz.".into()) }
+    let session = new_session(false);
+    unsafe { soup_session_set_user_agent(session.as_ptr(), c"Oyun Saat".as_ptr()); }
+    let accept = if url.starts_with("https://api.github.com/") { "application/vnd.github+json" } else { "application/octet-stream" };
+    request(&session,"GET",url,&[("Accept",accept)],&[],limit)
+        .map_err(|e| format!("Güncelleme indirilemedi. {}",e.replace("HowLongToBeat", "Güncelleme").replace("Süre yerelde duruyor.", "")))
 }

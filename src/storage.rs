@@ -13,8 +13,12 @@ mod mount;
 pub const WARNING: &str = "Ortak kayıt klasörüne yazılamıyor; süreler yerelde tutuluyor. Windows'ta Hızlı başlatmayı kapat.";
 type Replace = fn(&Path, &[u8]) -> io::Result<()>;
 
-#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 struct Settings {
+    #[serde(default = "enabled")]
+    auto_update_check: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    update_notified: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     shared_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -25,6 +29,12 @@ struct Settings {
     shared_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shared_relative: Option<PathBuf>,
+}
+
+fn enabled() -> bool { true }
+impl Default for Settings {
+    fn default() -> Self { Self { auto_update_check: true, update_notified: String::new(), shared_dir: None, shared_id: String::new(),
+        shared_uuid: None, shared_label: None, shared_relative: None } }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -157,6 +167,19 @@ fn copy_assets(from: &Path, to: &Path, store: &mut Store, base: Option<&Store>) 
 }
 
 impl Storage {
+    pub fn update_notified(&self) -> &str { &self.settings.update_notified }
+    pub fn mark_update_notified(&mut self, version: &str) -> io::Result<()> {
+        let mut next=self.settings.clone(); next.update_notified=version.into();
+        (self.replace)(&self.local.join("settings.json"), &serde_json::to_vec(&next)?)?;
+        self.settings=next; Ok(())
+    }
+    pub fn auto_update_check(&self) -> bool { self.settings.auto_update_check }
+    pub fn toggle_update_check(&mut self) -> io::Result<()> {
+        let mut next = self.settings.clone(); next.auto_update_check = !next.auto_update_check;
+        (self.replace)(&self.local.join("settings.json"), &serde_json::to_vec(&next)?)?;
+        self.settings = next; Ok(())
+    }
+
     pub fn open(local: &Path, replace: Replace, now: u64) -> io::Result<(Self, Store)> {
         let settings = read(&local.join("settings.json"))?
             .map(|b| serde_json::from_slice(&b)).transpose()?.unwrap_or_default();
@@ -215,6 +238,8 @@ impl Storage {
 
     fn remember(&mut self, dir: PathBuf, id: String, activating: bool) -> io::Result<()> {
         let mut settings = if activating { Settings::default() } else { self.settings.clone() };
+        settings.auto_update_check = self.settings.auto_update_check;
+        settings.update_notified = self.settings.update_notified.clone();
         settings.shared_dir = Some(dir);
         settings.shared_id = id;
         #[cfg(target_os = "linux")]
@@ -286,8 +311,9 @@ impl Storage {
             copy_assets(self.assets(), &self.local, &mut local, None)?;
         }
         self.local_save(&local)?;
-        (self.replace)(&self.local.join("settings.json"), b"{}")?;
-        self.settings = Settings::default();
+        let settings = Settings { auto_update_check: self.settings.auto_update_check, update_notified: self.settings.update_notified.clone(), ..Settings::default() };
+        (self.replace)(&self.local.join("settings.json"), &serde_json::to_vec(&settings)?)?;
+        self.settings = settings;
         self.offline = false;
         *store = local;
         Ok(())

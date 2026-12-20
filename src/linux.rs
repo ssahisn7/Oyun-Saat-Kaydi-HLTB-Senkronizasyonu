@@ -5,6 +5,7 @@ mod network;
 mod tracking;
 mod tray;
 mod ui;
+mod updater;
 
 use crate::{
     layout::*, model::{self, Game, Store, Link as HltbLink, WindowRect},
@@ -26,6 +27,7 @@ const SEND_DELAY: u64 = 600000;
 const RETRY: u64 = 300000;
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Action {
+    CheckUpdate, AutoUpdate, InstallUpdate,
     Open,
     Add,
     AddPath,
@@ -73,6 +75,7 @@ pub(crate) fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 struct State {
+    updates: crate::update::State,
     dir: PathBuf,
     store: Store,
     storage: crate::storage::Storage,
@@ -106,7 +109,7 @@ impl State {
         let (storage, store) = crate::storage::Storage::open(&dir, replace, now())?;
         let t = now();
         Ok(Self {
-            dir, store, storage, index: 0, first: 0, hover: None, pinned: None, focus: None, pressed: None,
+            updates: crate::update::State::new(t), dir, store, storage, index: 0, first: 0, hover: None, pinned: None, focus: None, pressed: None,
             input: Default::default(), activity: Default::default(), paused: false, last: t, saved: t,
             dirty: false, send_after: t + SEND_DELAY, retry_at: 0, syncing: false, linking: false,
             quitting: false, quit_after_sync: false, message: "Takip açık".into(), fetching: false,
@@ -220,7 +223,7 @@ impl State {
     }
 
     fn queue(&mut self, t: u64, force: bool) -> Vec<(HltbLink, u64)> {
-        if self.busy() || (!force && (t < self.retry_at || t < self.send_after || self.running()
+        if self.updates.installing || self.busy() || (!force && (t < self.retry_at || t < self.send_after || self.running()
             || self.quitting)) {
             return vec![]
         }
@@ -427,13 +430,19 @@ impl App {
 }
 
 fn generation(version: &str) -> u32 {
-    version.split('.').zip([10000000, 10000, 10, 1]).map(|(part, w)|
-        part.parse::<u32>().unwrap_or(0) * w).sum()
+    crate::update::version_number(version) as u32
 }
 
 fn takeover(bus: &gio::DBusConnection) -> bool {
     let call = |method: &str| bus.call_sync(Some(ID), "/OyunSaat", ID, method, None, None,
         gio::DBusCallFlags::NO_AUTO_START, 1000, gio::Cancellable::NONE);
+    if std::env::args_os().any(|a| a=="--after-update") {
+        for _ in 0..100 {
+            if call("Generation").is_err() { return true }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        return false
+    }
     let Ok(reply) = call("Generation") else { return true };
     if reply.get::<(u32,)>().is_none_or(|v| v.0 >= generation(env!("APP_VERSION"))) {
         return true
@@ -519,6 +528,7 @@ pub fn run() {
         glib::unix_signal_add_local_once(15, move || stop.finish());
         glib::timeout_add_local(Duration::from_millis(POLL), move || {
             app.sample();
+            app.update_poll();
             if !app.modal.get() { app.sync(false) }
             if app.window.upgrade().is_some() {
                 app.redraw();

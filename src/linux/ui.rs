@@ -221,7 +221,11 @@ impl App {
             let label = if action == Pause && self.state.borrow().paused {
                 "Devam"
             } else { label };
-            let item = gtk::Button::with_label(label);
+            if action == InstallUpdate && self.state.borrow().updates.ready.is_none() { continue }
+            let text = if action == InstallUpdate { format!("Güncelle ({})",self.state.borrow().updates.ready.as_ref().unwrap().manifest.version) }
+                else if action == AutoUpdate { format!("{}Otomatik güncelleme denetimi",if self.state.borrow().storage.auto_update_check() { "✓ " } else { "" }) }
+                else { label.to_string() };
+            let item = gtk::Button::with_label(&text);
             item.set_has_frame(false);
             item.set_sensitive(self.state.borrow().enabled(action));
             let a = self.clone();
@@ -320,7 +324,15 @@ impl App {
     }
 
     pub(super) fn command(self: &Rc<Self>, action: Action) {
+        if action == CheckUpdate { self.update_check(true); return }
+        if action == InstallUpdate { self.update_install(); return }
+        if action == AutoUpdate {
+            let result=self.state.borrow_mut().storage.toggle_update_check();
+            if let Err(e)=result { self.info(&format!("Ayar kaydedilemedi. {e}")); }
+            tray::update(self); return
+        }
         if action == Open { self.show(); return }
+        if self.state.borrow().updates.installing { self.info("Güncelleme işleminin bitmesini bekle."); return }
         if self.modal.get() || self.state.borrow().quit_after_sync { return }
         if !self.state.borrow().enabled(action) {
             self.info("Listeden uygun bir oyun seç. HowLongToBeat işlemi sürüyorsa bitmesini bekle.");
@@ -343,6 +355,7 @@ impl App {
     async fn handle(self: &Rc<Self>, action: Action) -> Result<()> {
         let index = self.state.borrow().index;
         match action {
+            CheckUpdate | AutoUpdate | InstallUpdate => (),
             Paths => {
                 let text = self.state.borrow().store.games[index].locations().collect::<Vec<_>>().join("\n");
                 self.ask(&text, &["Tamam"]).await;

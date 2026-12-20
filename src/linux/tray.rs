@@ -9,17 +9,23 @@ const ITEM: &str = "/StatusNotifierItem";
 const MENU: &str = "/MenuBar";
 const DBUSMENU: &str = "com.canonical.dbusmenu";
 const XML: &str = include_str!("tray.xml");
-pub const ITEMS: [(Action, &str); 8] = [(Open, "Oyun Saat'i aç"), (Pause, "Duraklat"),
+pub const ITEMS: [(Action, &str); 11] = [(Open, "Oyun Saat'i aç"), (Pause, "Duraklat"),
     (Sync, "HLTB'ye gönder"), (Startup, "Başlangıçta çalıştırmayı değiştir"),
     (Share, "Ortak kayıt klasörü…"), (Unshare, "Ortak kaydı kapat"),
-    (Har, "Seçili oyunu HAR dosyasıyla bağla"), (Quit, "Çıkış")];
+    (Har, "Seçili oyunu HAR dosyasıyla bağla"), (InstallUpdate,"Güncelle"), (CheckUpdate, "Güncellemeleri denetle"),
+    (AutoUpdate,"Otomatik güncelleme denetimi"), (Quit, "Çıkış")];
 
 type Props = BTreeMap<String, Variant>;
 fn entries(s: &State) -> Vec<(i32, Props)> {
     ITEMS.iter().enumerate().map(|(i, &(a, name))| {
         let label = if a == Pause && s.paused { "Devam" } else { name };
-        let props = Props::from([("label".into(), label.to_variant()), ("enabled".into(),
-            (a != Pause || s.running()).to_variant()), ("visible".into(), (a != Unshare || s.storage.active()).to_variant())]);
+        let label = if a==InstallUpdate { s.updates.ready.as_ref().map(|r| format!("Güncelle ({})",r.manifest.version)).unwrap_or_else(|| label.into()) } else { label.to_string() };
+        let mut props = Props::from([("label".into(), label.to_variant()), ("enabled".into(),
+            (a != Pause || s.running()).to_variant()), ("visible".into(), ((a != Unshare || s.storage.active()) && (a != InstallUpdate || s.updates.ready.is_some())).to_variant())]);
+        if a==AutoUpdate {
+            props.insert("toggle-type".into(),"checkmark".to_variant());
+            props.insert("toggle-state".into(),(if s.storage.auto_update_check() { 1i32 } else { 0 }).to_variant());
+        }
         (i as i32 + 1, props)
     }).collect()
 }

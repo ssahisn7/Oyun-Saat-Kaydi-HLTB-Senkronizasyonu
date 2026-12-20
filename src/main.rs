@@ -35,3 +35,5 @@ fn main() {
 #[cfg(any(target_os = "linux", all(test, not(any(windows, feature = "check-win")))))]
 #[path = "windows/gfx/layout.rs"]
 mod layout;
+
+mod update;

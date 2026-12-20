@@ -44,6 +44,15 @@ Aynı bilgisayarda aynı diskte Windows ve Ubuntu kullanıyorsan iki sistem tek 
 
 Ortak klasöre yazılamazsa (disk bağlı değil ya da salt okunur) süreler yerelde birikir ve klasör yeniden erişilebilir olunca aktarılır. Ubuntu açılışta ortak diski kendisi bağlamayı dener. Ubuntu disk salt okunur diyorsa Windows’ta **Hızlı başlatma**’yı kapat. Ortak kaydı bırakmak için **Ortak kaydı kapat**’ı seç. HLTB oturumu ortak değildir, iki sistemde ayrı ayrı giriş yapılır.
 
+## Güncelleme
+
+Oyun Saat açıldıktan bir dakika sonra ve sonra günde bir kez GitHub’da yeni kararlı sürüm olup olmadığına bakar (önizlemeler sayılmaz). Yeni sürüm varsa bildirim gösterir ve tepsi menüsünde **Güncelle (x.y.z)** çıkar. **Güncellemeleri denetle** ile elle de bakabilir, **Otomatik güncelleme denetimi** ile günlük denetimi kapatabilirsin. Denetim sırasında GitHub yalnız IP adresini görür, başka bilgi gönderilmez.
+
+Her sürümün dosya listesi geliştiricinin anahtarıyla imzalıdır; uygulama imzayı, sürüm numarasını (eski sürüme geri düşmeyi engeller), dosya boyutunu ve SHA-256 özetini doğrulamadan hiçbir şey kurmaz. Oyun takip edilirken ya da HLTB gönderimi sürerken güncelleme yapılmaz.
+
+- **Windows:** Yeni `OyunSaat.exe` (ve gerekirse `WebView2Loader.dll`) indirilir, eskisinin yerine konur ve uygulama kendini yeniden açar. Klasöre yazılamıyorsa indirme sayfası açılır.
+- **Ubuntu:** `.deb` ile kuruluysa paket indirilir ve sistemin şifre penceresiyle (`pkexec apt-get install`) kurulur. tar.gz ile kurulduysa indirme sayfası açılır.
+
 ## HowLongToBeat (isteğe bağlı)
 
 Oyun Saat, eşleştirdiğin profil kaydına bağlantıdan sonraki oynama süreni ekler. Son açık oyun kapandıktan 10 dakika sonra otomatik gönderim denenir. **Gönder** düğmesiyle elle gönderim Windows’ta canlı hesapla doğrulandı.
