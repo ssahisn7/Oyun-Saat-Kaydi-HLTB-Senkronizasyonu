@@ -68,7 +68,7 @@ impl Layout {
         let header = Rect::new(14, 0, w - 28, header_h);
         let title = Rect::new(42, 8, 114, 26);
         let badge = Rect::new(w - 166, 10, 152, 24);
-        let version = Rect::new(160, 13, (badge.x - 162).min(60), 21);
+        let version = Rect::new(160, 13, (badge.x - 162).min(84), 21);
         let status = Rect::new(14, h - footer_h + 4, w - 28, 26);
 
         let mut buttons = [Rect::default(); 9];

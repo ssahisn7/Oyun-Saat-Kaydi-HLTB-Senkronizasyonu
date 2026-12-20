@@ -2,11 +2,11 @@
 
 Oyun Saat, Windows ve Ubuntu’da oyun sürelerini arka planda kaydeder. Bunun asıl amacı gayri resmi edindiğin oyunların sürelerini kaydetmek. Uygulama sistem tepsisinde çalışır ve süreleri bilgisayarında saklar.
 
-Windows’ta (v0.4.0) pencere açıkken 2,5–2,8 MB, tepsiye küçültülünce (oyun takip ederken de) 2,1–2,4 MB RAM kullanıldığı ölçüldü. Ubuntu’da (v0.4.2) pencere açıkken yaklaşık 71 MB, tepsideyken yaklaşık 54 MB kullanır. HowLongToBeat giriş penceresi açıkken bellek geçici olarak artar, pencere kapanınca geri düşer.
+Windows’ta (v0.4.0) pencere açıkken 2,5–2,8 MB, tepsiye küçültülünce (oyun takip ederken de) 2,1–2,4 MB RAM kullanıldığı ölçüldü. Ubuntu’da (v0.4.4) pencere açıkken yaklaşık 71 MB, tepsideyken yaklaşık 54 MB kullanır. HowLongToBeat giriş penceresi açıkken bellek geçici olarak artar, pencere kapanınca geri düşer.
 
-**[Windows için v0.4.2 sürümünü indir](https://github.com/ssahisn7/Oyun-Saat-Kaydi-HLTB-Senkronizasyonu/releases/download/v0.4.2/OyunSaat-0.4.2-windows-x64.zip)**
+**[Windows için v0.4.4 sürümünü indir](https://github.com/ssahisn7/Oyun-Saat-Kaydi-HLTB-Senkronizasyonu/releases/download/v0.4.4/OyunSaat-0.4.4-windows-x64.zip)**
 
-**[Ubuntu için v0.4.2 sürümünü indir (.deb)](https://github.com/ssahisn7/Oyun-Saat-Kaydi-HLTB-Senkronizasyonu/releases/download/v0.4.2/oyun-saat_0.4.2_amd64.deb)** — `sudo apt install ./oyun-saat_0.4.2_amd64.deb` ile kur.
+**[Ubuntu için v0.4.4 sürümünü indir (.deb)](https://github.com/ssahisn7/Oyun-Saat-Kaydi-HLTB-Senkronizasyonu/releases/download/v0.4.4/oyun-saat_0.4.4_amd64.deb)** — `sudo apt install ./oyun-saat_0.4.4_amd64.deb` ile kur.
 
 ZIP’i bir klasöre çıkar, `OyunSaat.exe` ile `WebView2Loader.dll` aynı klasörde kalsın. Ubuntu’da `.deb` dosyasına çift tıklamak yerine yukarıdaki `apt` komutunu kullan.
 
