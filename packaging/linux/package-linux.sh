@@ -32,7 +32,7 @@ Architecture: amd64
 Section: games
 Priority: optional
 Maintainer: Oyun Saat <ssahisn7@users.noreply.github.com>
-Depends: libgtk-4-1 (>= 4.10), libwebkitgtk-6.0-4, libsoup-3.0-0
+Depends: libgtk-4-1 (>= 4.10), libwebkitgtk-6.0-4, libsoup-3.0-0, libsecret-1-0
 Description: Oyun sürelerini kaydeden masaüstü uygulaması
  Oyun oturumlarını takip eder ve HowLongToBeat ile eşitler.
 CONTROL

@@ -22,10 +22,8 @@ type Error = *mut *mut glib::ffi::GError;
 
 #[link(name="webkitgtk-6.0")]
 unsafe extern "C" {
-    fn webkit_network_session_new(data: *const c_char, cache: *const c_char) -> Obj;
+    fn webkit_network_session_new_ephemeral() -> Obj;
     fn webkit_network_session_get_cookie_manager(session: Obj) -> Obj;
-    fn webkit_cookie_manager_set_persistent_storage(manager: Obj,
-        path: *const c_char, kind: i32);
     fn webkit_web_view_get_type() -> usize;
     fn webkit_web_view_load_uri(view: Obj, uri: *const c_char);
     fn webkit_web_view_stop_loading(view: Obj);
@@ -126,13 +124,12 @@ fn navigate(view: &gtk::Widget, uri: &str) {
 }
 
 fn create(profile: &Path) -> Result<(gtk::Widget, glib::Object, glib::Object), String> {
-    std::fs::create_dir_all(profile).map_err(|e| e.to_string())?;
-    let path = |p: &Path| CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+    // Nothing is kept on disk: v0.4.2 and older stored cookies in plain text here.
+    // The session is restored from the keyring (network::load_cookie) instead.
+    let _ = std::fs::remove_dir_all(profile);
     let (view, manager, session) = unsafe {
-        let session: glib::Object = from_glib_full(webkit_network_session_new(path(profile).as_ptr(),
-            path(&profile.join("cache")).as_ptr()));
+        let session: glib::Object = from_glib_full(webkit_network_session_new_ephemeral());
         let m = webkit_network_session_get_cookie_manager(session.as_ptr());
-        webkit_cookie_manager_set_persistent_storage(m, path(&profile.join("cookies.sqlite")).as_ptr(), 1);
         let view =
             glib::Object::builder_with_type(from_glib(webkit_web_view_get_type())).property("network-session",
             &session).build().downcast::<gtk::Widget>().map_err(|_| "WebKit açılamadı.")?;

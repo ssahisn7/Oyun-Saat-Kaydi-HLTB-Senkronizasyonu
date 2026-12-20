@@ -1,4 +1,3 @@
-use super::replace;
 use crate::{hltb, model::Link};
 use gtk4::{
     gio, glib::{self, translate::*},
@@ -174,17 +173,122 @@ fn request(session: &glib::Object, method: &str, path: &str,
     }
 }
 
+// The HLTB session cookie lives in the desktop keyring (Secret Service, e.g. GNOME
+// Keyring), encrypted with the login password, like DPAPI on Windows. It is never
+// written to disk in plain text; a file left by v0.4.2 or older is moved and deleted.
 pub fn save_cookie(dir: &Path, cookie: &str) -> Result<(), String> {
-    replace(&dir.join(SESSION_FILE), cookie.as_bytes()).map_err(|_|
-        "HowLongToBeat oturumu kaydedilemedi.".into())
+    keyring::store(cookie).map_err(|e| format!("HowLongToBeat oturumu anahtarlığa kaydedilemedi. {e}"))?;
+    let _ = fs::remove_file(dir.join(SESSION_FILE));
+    keyring::set_known(true);
+    Ok(())
 }
 
 pub fn load_cookie(dir: &Path) -> Result<String, String> {
-    let value = fs::read_to_string(dir.join(SESSION_FILE)).map_err(|_| "HowLongToBeat oturumu bulunamadı.")?;
+    migrate(dir);
+    let value = keyring::lookup()?.ok_or("HowLongToBeat oturumu bulunamadı.")?;
     Ok(hltb::session_cookie(value.split(';').filter_map(|s| s.trim().split_once('=')))?)
 }
 
-pub fn has_cookie(dir: &Path) -> bool { dir.join(SESSION_FILE).is_file() }
+pub fn has_cookie(dir: &Path) -> bool {
+    if let Some(known) = keyring::known() { return known }
+    migrate(dir);
+    let found = keyring::lookup().ok().flatten().is_some();
+    keyring::set_known(found);
+    found
+}
+
+fn migrate(dir: &Path) {
+    // WebKit cookie store of v0.4.2 and older (plain text); the login window is ephemeral now.
+    let _ = fs::remove_dir_all(dir.join("hltb-browser"));
+    let file = dir.join(SESSION_FILE);
+    let Ok(old) = fs::read_to_string(&file) else { return };
+    if keyring::store(old.trim()).is_ok() {
+        // Overwrite before unlinking so the plain text does not linger in the file's blocks.
+        let _ = fs::write(&file, vec![0u8; old.len()]);
+        let _ = fs::remove_file(&file);
+    }
+}
+
+#[cfg(not(test))]
+mod keyring {
+    use gtk4::glib;
+    use std::{ffi::{c_char, c_void, CStr}, ptr::{null, null_mut},
+        sync::atomic::{AtomicU8, Ordering}};
+
+    #[repr(C)]
+    struct Attribute { name: *const c_char, kind: i32 }
+    #[repr(C)]
+    struct Schema {
+        name: *const c_char, flags: i32, attributes: [Attribute; 32],
+        reserved: i32, reserved_ptr: [*mut c_void; 7],
+    }
+    type Error = *mut glib::ffi::GError;
+
+    #[link(name="secret-1")]
+    unsafe extern "C" {
+        fn secret_password_store_sync(schema: *const Schema, collection: *const c_char,
+            label: *const c_char, password: *const c_char, cancellable: *mut c_void,
+            error: *mut Error, ...) -> i32;
+        fn secret_password_lookup_sync(schema: *const Schema, cancellable: *mut c_void,
+            error: *mut Error, ...) -> *mut c_char;
+        fn secret_password_free(password: *mut c_char);
+    }
+
+    fn schema() -> Schema {
+        let mut attributes: [Attribute; 32] = std::array::from_fn(|_| Attribute { name: null(), kind: 0 });
+        attributes[0] = Attribute { name: c"service".as_ptr(), kind: 0 };
+        Schema { name: c"io.github.ssahisn7.OyunSaat".as_ptr(), flags: 0, attributes,
+            reserved: 0, reserved_ptr: [null_mut(); 7] }
+    }
+
+    fn take_error(error: Error) -> String {
+        if error.is_null() { return "Anahtarlık (GNOME Keyring) bulunamadı.".into() }
+        let text = unsafe { CStr::from_ptr((*error).message).to_string_lossy().into_owned() };
+        unsafe { glib::ffi::g_error_free(error) };
+        text
+    }
+
+    pub fn store(cookie: &str) -> Result<(), String> {
+        let value = std::ffi::CString::new(cookie).map_err(|_| "Geçersiz oturum.")?;
+        let mut error: Error = null_mut();
+        let ok = unsafe { secret_password_store_sync(&schema(), c"default".as_ptr(),
+            c"Oyun Saat – HowLongToBeat oturumu".as_ptr(), value.as_ptr(), null_mut(), &mut error,
+            c"service".as_ptr(), c"howlongtobeat".as_ptr(), null::<c_char>()) };
+        if ok != 0 { Ok(()) } else { Err(take_error(error)) }
+    }
+
+    pub fn lookup() -> Result<Option<String>, String> {
+        let mut error: Error = null_mut();
+        let raw = unsafe { secret_password_lookup_sync(&schema(), null_mut(), &mut error,
+            c"service".as_ptr(), c"howlongtobeat".as_ptr(), null::<c_char>()) };
+        if raw.is_null() {
+            return if error.is_null() { Ok(None) } else { Err(take_error(error)) }
+        }
+        let value = unsafe { CStr::from_ptr(raw).to_string_lossy().into_owned() };
+        unsafe { secret_password_free(raw) };
+        Ok(Some(value))
+    }
+
+    // 0 = not looked up yet, 1 = absent, 2 = present. has_cookie runs on every UI refresh.
+    static KNOWN: AtomicU8 = AtomicU8::new(0);
+    pub fn known() -> Option<bool> {
+        match KNOWN.load(Ordering::Relaxed) { 0 => None, v => Some(v == 2) }
+    }
+    pub fn set_known(found: bool) { KNOWN.store(if found { 2 } else { 1 }, Ordering::Relaxed) }
+}
+
+// Tests must not touch the user's real keyring.
+#[cfg(test)]
+mod keyring {
+    use std::{cell::RefCell};
+    thread_local! { static VALUE: RefCell<Option<String>> = const { RefCell::new(None) }; }
+    pub fn store(cookie: &str) -> Result<(), String> {
+        VALUE.with(|v| *v.borrow_mut() = Some(cookie.into())); Ok(())
+    }
+    pub fn lookup() -> Result<Option<String>, String> { Ok(VALUE.with(|v| v.borrow().clone())) }
+    pub fn known() -> Option<bool> { None }
+    pub fn set_known(_: bool) {}
+}
 
 fn get_bytes(path: &str, cookie: Option<&str>, accept: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut headers = vec![("Accept",accept),("Referer","https://howlongtobeat.com/")];
