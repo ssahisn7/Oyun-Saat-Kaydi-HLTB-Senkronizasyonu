@@ -79,3 +79,17 @@ Ubuntu’da GTK4 ve WebKitGTK 6.0 geliştirme paketleri gerekir (`libgtk-4-dev`,
 cargo test --locked
 bash packaging/linux/package-linux.sh   # dist/ altında .deb ve tar.gz
 ```
+
+## Lisans
+
+Copyright (C) 2026 ssahisn7
+
+Oyun Saat’in kaynak kodu [GNU Genel Kamu Lisansı sürüm 3](LICENSE) (GPL-3.0-only) ile lisanslanmıştır. Kodu kullanabilir, değiştirebilir ve dağıtabilirsin; dağıttığın sürümün kaynak kodunu da aynı lisansla sunman gerekir. Program hiçbir garanti verilmeden sunulur.
+
+**Görseller bu lisansa dahil değildir.** Üst paneldeki arka plan görseli ve uygulama simgesi GPL-3.0 kapsamı dışındadır, hakları kendi sahiplerine aittir ve bu depo onlar için kullanım ya da dağıtım izni vermez. Kapsam dışı dosyalar:
+
+- `assets/hero-bg.png`
+- `assets/app.ico` ile bu simgeyi içeren `assets/app.res` ve `assets/app-res.o`
+- `packaging/linux/io.github.ssahisn7.OyunSaat.png`
+
+Kendi sürümünü dağıtacaksan bu görselleri kendi görsellerinle değiştir.
