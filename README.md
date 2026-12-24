@@ -93,3 +93,7 @@ Oyun Saat’in kaynak kodu [GNU Genel Kamu Lisansı sürüm 3](LICENSE) (GPL-3.0
 - `packaging/linux/io.github.ssahisn7.OyunSaat.png`
 
 Kendi sürümünü dağıtacaksan bu görselleri kendi görsellerinle değiştir.
+
+**WebView2 için ek izin:** Oyun Saat’i ya da değiştirilmiş halini Microsoft Edge WebView2 (`WebView2Loader.dll` dahil) ile birlikte dağıtabilirsin; WebView2’nin kaynak kodunu vermen gerekmez. Bağlayıcı metin [NOTICE.txt](NOTICE.txt) dosyasındadır.
+
+Kullanılan kütüphanelerin lisansları [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt) dosyasındadır.

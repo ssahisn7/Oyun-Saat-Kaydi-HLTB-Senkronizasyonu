@@ -14,6 +14,7 @@ for name in "$deb" "$archive"; do
         exit 1
     fi
 done
+python3 packaging/third-party-licenses.py --check
 L=$HOME/.local/opt/webkit-dev/root/usr/lib/x86_64-linux-gnu
 export PKG_CONFIG_PATH=$L/pkgconfig RUSTFLAGS="-L native=$L"
 cargo build --release --locked
@@ -24,6 +25,8 @@ bin="${CARGO_TARGET_DIR:-target}/release/oyun-saat"
 install -Dm755 "$bin" "$root/usr/bin/oyun-saat"
 install -Dm644 "packaging/linux/$id.desktop" "$root/usr/share/applications/$id.desktop"
 install -Dm644 "packaging/linux/$id.png" "$root/usr/share/icons/hicolor/256x256/apps/$id.png"
+install -Dm644 NOTICE.txt "$root/usr/share/doc/oyun-saat/copyright"
+install -m644 LICENSE THIRD-PARTY-LICENSES.txt "$root/usr/share/doc/oyun-saat/"
 mkdir -p "$root/DEBIAN"
 cat > "$root/DEBIAN/control" <<CONTROL
 Package: oyun-saat
@@ -40,6 +43,7 @@ dpkg-deb --build --root-owner-group "$root" "$work/$deb"
 install -Dm755 "$bin" "$work/$folder/oyun-saat"
 install -m755 packaging/linux/install.sh "$work/$folder/"
 install -m644 "packaging/linux/$id.desktop" "packaging/linux/$id.png" "$work/$folder/"
+install -m644 LICENSE NOTICE.txt THIRD-PARTY-LICENSES.txt "$work/$folder/"
 tar --owner=0 --group=0 -C "$work" -czf "$work/$archive" "$folder"
 # Hard links fail if an output appeared while compiling.
 ln "$work/$deb" "dist/$deb"

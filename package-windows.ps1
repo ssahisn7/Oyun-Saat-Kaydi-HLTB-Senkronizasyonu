@@ -31,6 +31,10 @@ try {
     New-Item -ItemType Directory -Path $portable | Out-Null
     Copy-Item -LiteralPath $exe -Destination (Join-Path $portable 'OyunSaat.exe')
     Copy-Item -LiteralPath $loader -Destination $portable
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'LICENSE') -Destination (Join-Path $portable 'LICENSE.txt')
+    foreach ($name in 'NOTICE.txt', 'THIRD-PARTY-LICENSES.txt') {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $portable
+    }
     New-Item -ItemType Directory -Path $dist -Force | Out-Null
     $zip = Join-Path $dist "OyunSaat-$version-windows-x64.zip"
     Compress-Archive -Path (Join-Path $portable '*') -DestinationPath $zip -Force

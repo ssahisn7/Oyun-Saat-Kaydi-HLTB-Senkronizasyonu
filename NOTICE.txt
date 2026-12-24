@@ -1,0 +1,35 @@
+Oyun Saat
+Copyright (C) 2026 ssahisn7
+
+Bu program özgür yazılımdır: Free Software Foundation tarafından yayınlanan
+GNU Genel Kamu Lisansı'nın yalnız 3. sürümünün (GPL-3.0-only) koşulları altında
+dağıtabilir ve/veya değiştirebilirsin. Program yararlı olması umuduyla, HİÇBİR
+GARANTİ VERİLMEDEN dağıtılır. Lisansın tam metni LICENSE dosyasındadır.
+
+Kaynak kodu:
+https://github.com/ssahisn7/Oyun-Saat-Kaydi-HLTB-Senkronizasyonu
+
+Görseller
+---------
+Üst paneldeki arka plan görseli ve uygulama simgesi bu lisansa dahil değildir.
+Hakları kendi sahiplerine aittir; bu proje onlar için kullanım ya da dağıtım
+izni vermez. Kaynak depodaki dosyalar:
+  assets/hero-bg.png
+  assets/app.ico, assets/app.res, assets/app-res.o
+  packaging/linux/io.github.ssahisn7.OyunSaat.png
+Kendi sürümünü dağıtacaksan bu görselleri kendi görsellerinle değiştir.
+
+Additional permission under GNU GPL version 3 section 7
+-------------------------------------------------------
+If you modify this Program, or any covered work, by linking or combining it
+with Microsoft Edge WebView2 (including WebView2Loader.dll and the WebView2
+Runtime), or a modified version of that software, containing parts covered by
+the terms of its own license, the licensors of this Program grant you
+additional permission to convey the resulting work. Corresponding Source for a
+non-source form of such a combination does not need to include the source code
+of Microsoft Edge WebView2.
+
+(Türkçe özet: Bu programı ya da değiştirilmiş halini Microsoft Edge WebView2 ile
+birlikte dağıtabilirsin; WebView2'nin kaynak kodunu vermen gerekmez.)
+
+Üçüncü taraf bileşenlerin lisansları THIRD-PARTY-LICENSES.txt dosyasındadır.

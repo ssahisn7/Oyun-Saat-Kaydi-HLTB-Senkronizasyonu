@@ -4,6 +4,9 @@ cd "$(dirname "$0")/.."
 version=${1:?kullanım: packaging/release-manifest.sh <sürüm>}
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo 'Geçersiz sürüm.' >&2; exit 1; }
 out="dist/update-$version"
+for name in LICENSE.txt NOTICE.txt THIRD-PARTY-LICENSES.txt; do
+    unzip -l "dist/OyunSaat-$version-windows-x64.zip" "$name" >/dev/null || { echo "Zip içinde $name yok." >&2; exit 1; }
+done
 mkdir -p "$out"
 unzip -p "dist/OyunSaat-$version-windows-x64.zip" OyunSaat.exe > "$out/OyunSaat.exe"
 unzip -p "dist/OyunSaat-$version-windows-x64.zip" WebView2Loader.dll > "$out/WebView2Loader.dll"
